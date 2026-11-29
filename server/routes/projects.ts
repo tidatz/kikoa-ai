@@ -138,8 +138,10 @@ projectRoutes.get("/projects", async (c) => {
 });
 
 const NewProject = z.object({
-  name: z.string().trim().min(2).max(80),
-  idea: z.string().trim().min(20, "Describe the idea in at least 20 characters.").max(8000),
+  name: z.string().trim().min(2).max(80).optional(),
+  idea: z.string().trim().min(8, "Describe what you want to build in a few more words.").max(8000),
+  /** One prompt → one app: build automatically as soon as the plan is ready. */
+  autoBuild: z.boolean().default(true),
   projectType: z.string().max(60).optional(),
   orgId: z.string().uuid().optional(),
   references: z.array(z.object({ key: z.string().max(200).optional(), url: z.string().url().max(500).optional() })).max(6).default([]),
@@ -149,6 +151,9 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
   const u = userOf(c);
   const input = await body(c, NewProject);
   const pricing = await getSetting("ai.pricing");
+  const autoName = !input.name;
+  const name = input.name ?? nameFromIdea(input.idea);
+  const brief = { idea: input.idea, projectType: input.projectType ?? null, autoName, autoBuild: input.autoBuild };
   const { project, spec } = await asUser(u.id, async (tx) => {
     const ent = await entitlements(tx, u.id);
     const r: any = await tx.execute(sql`select count(*)::int as n from projects where owner_id = ${u.id}`);
@@ -156,24 +161,31 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
     if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
     const [project] = await tx.insert(projects).values({
-      ownerId: u.id, orgId: input.orgId ?? null, name: input.name, slug: `${slugify(input.name)}-${randomToken(3)}`,
+      ownerId: u.id, orgId: input.orgId ?? null, name, slug: `${slugify(name)}-${randomToken(3)}`,
       description: input.idea.slice(0, 280), status: "draft",
     }).returning();
     const [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
     await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.idea });
-    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null } }).returning();
+    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief }).returning();
     return { project, spec };
   });
   try {
     const refs = await resolveReferences(u.id, input.references);
-    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { idea: input.idea, projectType: input.projectType ?? null, references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
+    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { ...brief, references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
   } catch (e) {
     await asSystem((tx) => tx.update(projects).set({ statusDetail: `Reference skipped: ${(e as Error).message}` }).where(eq(projects.id, project.id)));
   }
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id, autoBuild: input.autoBuild, origin: origin(c) }, idempotencyKey: idem(c), coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
     .catch(async (e) => { await asSystem((tx) => tx.update(projects).set({ status: "blocked", statusDetail: (e as Error).message }).where(eq(projects.id, project.id))); throw e; });
   return ok(c, { project, jobId: job.id }, 201);
 });
+
+/** Readable placeholder name until the Product Analyst proposes one. */
+function nameFromIdea(idea: string) {
+  const words = idea.replace(/[^\p{L}\p{N}\s'-]/gu, " ").split(/\s+/).filter(Boolean).slice(0, 5).join(" ");
+  const n = words.length >= 2 ? words : "New project";
+  return (n.charAt(0).toUpperCase() + n.slice(1)).slice(0, 60);
+}
 
 projectRoutes.get("/projects/:id", async (c) => {
   const u = userOf(c);

@@ -21,7 +21,7 @@ export const DEFAULT_SETTINGS = {
   } as Record<RouteKey, ModelRoute>,
   "ai.limits": {
     maxRetries: 2, // debugging rounds after failed checks
-    maxTasksPerBuild: 8,
+    maxTasksPerBuild: 4, // fewer, larger tasks: cheaper and more coherent output
     maxContextChars: 60000, // cap on file content sent per call
     maxFilesPerProject: 60,
     maxProjectBytes: 1_500_000,

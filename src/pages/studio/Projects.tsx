@@ -10,11 +10,11 @@ export default function Projects() {
   const list = (data ?? []).filter((p) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || p.description.toLowerCase().includes(q.toLowerCase()));
   return (
     <div className="fade-in">
-      <SectionTitle title="My Projects" desc="Every project keeps its plan, files, checkpoints, conversation and deployment history."
-        action={<Link to="/app/projects/new"><Button><Plus className="size-4" />New project</Button></Link>} />
+      <SectionTitle title="My Projects" desc="Open a project to keep building, connect a database or domain, and publish."
+        action={<Link to="/app"><Button><Plus className="size-4" />New project</Button></Link>} />
       <ErrorNote error={error} />
       {loading ? <Spinner /> : !data?.length ? (
-        <Card><Empty icon={<FolderKanban className="size-8" />} title="No projects yet" desc="Start by describing what you want to build." action={<Link to="/app/projects/new"><Button>Create your first project</Button></Link>} /></Card>
+        <Card><Empty icon={<FolderKanban className="size-8" />} title="No projects yet" desc="Start by describing what you want to build." action={<Link to="/app"><Button>Create your first project</Button></Link>} /></Card>
       ) : (
         <>
           <div className="relative max-w-sm mb-4"><Search className="size-4 absolute left-3 top-3 text-subtle" /><Input placeholder="Search projects" className="pl-9" value={q} onChange={(e) => setQ(e.target.value)} /></div>

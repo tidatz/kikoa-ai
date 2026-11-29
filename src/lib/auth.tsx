@@ -35,7 +35,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const r = await handleAuthCallback();
         if (r?.type === "recovery") setRecovery(true);
-        if (r?.type === "confirmation") setCallbackMessage("Email confirmed. Welcome to KIKOA AI.");
+        if (r?.type === "confirmation") setCallbackMessage("Email confirmed. Welcome to Kikoa AI.");
         if (r?.type === "email_change") setCallbackMessage("Email address updated.");
       } catch (e) { setCallbackMessage((e as Error).message); }
       await refresh();

@@ -55,3 +55,5 @@ export function availableProfiles(connected: string[]) {
 
 /** Reserved file written by KIKOA (never by the AI) with the browser-safe database config. */
 export const RESERVED_CONFIG = "kikoa.config.js";
+/** Path older prompts told the AI to import. Served and validated as an alias of RESERVED_CONFIG. */
+export const LEGACY_CONFIG = "kikoa.config.ts";

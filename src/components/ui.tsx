@@ -6,13 +6,14 @@ export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Bool
 
 export function Logo({ size = 28, word = true }: { size?: number; word?: boolean }) {
   return (
-    <span className="inline-flex items-center gap-2.5">
+    <span className="inline-flex items-center gap-2">
       <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden>
-        <rect width="64" height="64" rx="14" fill="#0B1840" stroke="#1D2F63" />
-        <path d="M20 14v36" stroke="#176BFF" strokeWidth="7" strokeLinecap="round" />
-        <path d="M44 14 27 32l17 18" fill="none" stroke="#20D5FF" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round" />
+        <defs><linearGradient id="kikoa-k" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#4FB4FF" /><stop offset="1" stopColor="#1F5BFF" /></linearGradient></defs>
+        <path d="M8 6h14v52H8z" fill="#1F5BFF" />
+        <path d="M22 30 42 6h16L36 33z" fill="url(#kikoa-k)" />
+        <path d="M30 37l9-8 20 29H43z" fill="url(#kikoa-k)" />
       </svg>
-      {word && <span className="font-display font-semibold tracking-tight text-[17px]">KIKOA<span className="text-cyan"> AI</span></span>}
+      {word && <span className="font-display font-bold tracking-tight text-[19px]">Kikoa</span>}
     </span>
   );
 }

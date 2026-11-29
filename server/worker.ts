@@ -1,8 +1,8 @@
 import { and, eq, ne, desc, asc } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
-import { approvals, buildRuns, databaseMigrations, databases, deployments, projects, projectVersions, testRuns } from "../db/schema.ts";
+import { approvals, buildRuns, conversations, databaseMigrations, databases, deployments, messages, projects, projectSpecs, projectVersions, testRuns } from "../db/schema.ts";
 import { asSystem } from "./db.ts";
-import { claimJob, finishJob, setStage, addEvent, type JobRow } from "./jobs.ts";
+import { claimJob, finishJob, setStage, addEvent, enqueueJob, type JobRow } from "./jobs.ts";
 import { runBuild, runModify, runPlan } from "./engine/orchestrator.ts";
 import { runStaticChecks, summarize } from "./engine/qa.ts";
 import { applyOps, filesMap } from "./engine/files.ts";
@@ -22,7 +22,10 @@ export async function runJob(jobId: string) {
     if (!handler) throw new Error(`Unknown job kind ${job.kind}`);
     const out = await handler(job);
     if (out && out.ok === false) await finishJob(job, { ok: false, output: out, error: out.error ?? "Checks failed" });
-    else await finishJob(job, { ok: true, output: out });
+    else {
+      await finishJob(job, { ok: true, output: out });
+      if (job.kind === "plan" && (job.input as any)?.autoBuild) await autoBuild(job, out?.specId);
+    }
   } catch (e) {
     const msg = (e as Error).message || "Unexpected error";
     console.error("job failed", job.id, job.kind, msg);
@@ -30,6 +33,31 @@ export async function runJob(jobId: string) {
       await asSystem((tx) => tx.update(projects).set({ status: "failed", statusDetail: msg.slice(0, 300) }).where(eq(projects.id, job.projectId!)));
     }
     await finishJob(job, { ok: false, error: msg });
+  }
+}
+
+/**
+ * One prompt → one app. Runs after the plan job has finished (so the one-active-AI-job
+ * rule allows the build): approves the fresh plan and queues the build. If the user lacks
+ * coins the plan stays ready and the conversation explains what to do next.
+ */
+async function autoBuild(job: JobRow, specId?: string) {
+  if (!specId || !job.projectId) return;
+  const say = (content: string) => asSystem(async (tx) => {
+    let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, job.projectId!)).orderBy(asc(conversations.createdAt)).limit(1);
+    if (!conv) [conv] = await tx.insert(conversations).values({ projectId: job.projectId! }).returning();
+    await tx.insert(messages).values({ conversationId: conv.id, projectId: job.projectId!, role: "assistant", content, jobId: job.id });
+  });
+  try {
+    await asSystem(async (tx) => {
+      await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, job.projectId!), eq(projectSpecs.status, "approved")));
+      await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date() }).where(eq(projectSpecs.id, specId));
+    });
+    const pricing = await getSetting("ai.pricing");
+    const origin = String((job.input as any).origin ?? process.env.URL ?? "");
+    await enqueueJob({ userId: job.userId, projectId: job.projectId, kind: "build", input: { specId }, idempotencyKey: `autobuild:${job.id}`, coins: pricing.build, reason: "Build", origin });
+  } catch (e) {
+    await say(`The plan is ready but the build could not start: ${(e as Error).message} Press Build when you are ready.`);
   }
 }
 
@@ -242,6 +270,8 @@ export async function verifyDatabase(userId: string, databaseId: string) {
     secretsEnc, verifiedAt: new Date(), lastError: null, updatedAt: new Date(),
   }).where(eq(databases.id, databaseId)));
   await writeConfigFile(db.projectId);
+  // A connected database upgrades a plain web project, so later changes use Supabase and get RLS checks.
+  await asSystem((tx) => tx.update(projects).set({ techProfile: "static-supabase" }).where(and(eq(projects.id, db.projectId), eq(projects.techProfile, "static-web"))));
   return { verified: true };
 }
 
