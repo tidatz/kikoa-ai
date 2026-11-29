@@ -70,6 +70,8 @@ export async function runPlan(job: JobRow) {
     prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\n${refText}`,
   });
   const requirements = parseJson(analysis.text);
+  // Hard guard against scope creep: optional extras are never built.
+  requirements.features = (requirements.features ?? []).filter((f: any) => f?.priority !== "could");
   await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
   await asSystem((tx) => tx.update(projectSpecs).set({ requirements }).where(eq(projectSpecs.id, spec.id)));
 
@@ -91,10 +93,12 @@ export async function runPlan(job: JobRow) {
   architecture.tasks = (architecture.tasks ?? []).slice(0, limits.maxTasksPerBuild);
   await asSystem(async (tx) => {
     await tx.update(projectSpecs).set({ architecture }).where(eq(projectSpecs.id, spec.id));
-    await tx.update(projects).set({ projectType: requirements.projectType ?? null, techProfile: architecture.techProfile, status: "plan_ready", statusDetail: null }).where(eq(projects.id, project.id));
+    const autoName = brief.autoName && typeof requirements.name === "string" && requirements.name.trim().length >= 2 ? requirements.name.trim().slice(0, 80) : null;
+    await tx.update(projects).set({ ...(autoName ? { name: autoName } : {}), projectType: requirements.projectType ?? null, techProfile: architecture.techProfile, status: "plan_ready", statusDetail: null }).where(eq(projects.id, project.id));
   });
   const clar = (requirements.clarifications ?? []).length;
-  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — I will use the stated defaults unless you change them.` : ""}\n\nReview the plan and press **Start building** to continue.`, job.id);
+  const pages = (requirements.pages ?? []).map((p: any) => p.name).filter(Boolean).join(", ");
+  await assistantSay(project.id, `${requirements.summary ?? "Plan ready."}\n\nPages: ${pages || "index"} · ${architecture.tasks.length} build step(s) · ${profileById(architecture.techProfile).name}.${clar ? `\nAssumptions: ${(requirements.clarifications ?? []).map((c: any) => c.defaultAssumption).filter(Boolean).join("; ")}` : ""}`, job.id);
   await appendMemory(project.id, `Plan v${spec.version} created (${architecture.techProfile}).`);
   return { specId: spec.id };
 }

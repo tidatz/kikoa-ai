@@ -17,7 +17,7 @@ export default function PlanCards({ plans, currentId, onChoose, paymentsAvailabl
         const current = p.id === currentId;
         const highlight = p.id === "pro";
         return (
-          <div key={p.id} className={cx("rounded-xl border p-5 flex flex-col bg-navy-850/80", highlight ? "border-blue/60 glow" : "border-line")}>
+          <div key={p.id} className={cx("rounded-xl border p-5 flex flex-col bg-navy-850/80", highlight ? "border-blue/60 glow-btn" : "border-line")}>
             <div className="flex items-center justify-between">
               <h3 className="font-semibold">{p.name}</h3>
               {current && <span className="text-[11px] rounded bg-cyan/15 text-cyan px-1.5 py-0.5">Current</span>}

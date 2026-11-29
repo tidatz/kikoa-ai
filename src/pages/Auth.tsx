@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams, Navigate } from "react-router";
 import { login, signup, requestPasswordRecovery, updateUser, AuthError, MissingIdentityError } from "@netlify/identity";
 import { Button, Input, Label, Logo, Notice, Card, Modal } from "../components/ui";
 import { useAuth } from "../lib/auth";
+import { pendingPrompt } from "../components/PromptBox";
 
 function authMessage(e: unknown) {
   if (e instanceof MissingIdentityError) return "Sign-in is not available on this deployment yet.";
@@ -48,8 +49,8 @@ export function Login() {
     try { await requestPasswordRecovery(email.trim()); setSent(true); } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
   return (
-    <AuthFrame title={forgot ? "Reset your password" : "Sign in"} sub={forgot ? "We'll email you a secure reset link." : <>New to KIKOA? <Link to="/register" className="text-cyan">Create an account</Link></>}>
-      {sent ? <Notice tone="ok">If an account exists for {email}, a reset link is on its way. The link opens KIKOA where you can choose a new password.</Notice> : (
+    <AuthFrame title={forgot ? "Reset your password" : "Sign in"} sub={forgot ? "We'll email you a secure reset link." : <>New to Kikoa? <Link to="/register" className="text-cyan">Create an account</Link></>}>
+      {sent ? <Notice tone="ok">If an account exists for {email}, a reset link is on its way. The link opens Kikoa where you can choose a new password.</Notice> : (
         <form onSubmit={forgot ? sendReset : submit} className="space-y-4">
           {err && <Notice tone="bad">{err}</Notice>}
           <label className="block"><Label>Email</Label><Input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
@@ -79,8 +80,9 @@ export function Register() {
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
   return (
-    <AuthFrame title="Create your KIKOA account" sub={<>Already registered? <Link to="/login" className="text-cyan">Sign in</Link></>}>
-      {pending ? <Notice tone="ok">Check {email} for a confirmation link. After confirming you'll land in your Studio with 10 free AI Coins.</Notice> : (
+    <AuthFrame title="Create your Kikoa account" sub={<>Already registered? <Link to="/login" className="text-cyan">Sign in</Link></>}>
+      {pendingPrompt.peek() && !pending && <div className="mb-4"><Notice tone="info">Your idea is saved. Create your account and it will be waiting for you.</Notice></div>}
+      {pending ? <Notice tone="ok">Check {email} for a confirmation link. After confirming, your saved idea and 10 free AI Coins will be waiting.</Notice> : (
         <form onSubmit={submit} className="space-y-4">
           {err && <Notice tone="bad">{err}</Notice>}
           <label className="block"><Label>Full name</Label><Input autoComplete="name" required value={name} onChange={(e) => setName(e.target.value)} /></label>

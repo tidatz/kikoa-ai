@@ -5,7 +5,7 @@ import { asSystem } from "../db.ts";
 import { ok } from "../http.ts";
 import { verifySignature } from "../crypto.ts";
 import { filesMap } from "../engine/files.ts";
-import { RESERVED_CONFIG, TECH_PROFILES } from "../engine/registry.ts";
+import { LEGACY_CONFIG, RESERVED_CONFIG, TECH_PROFILES } from "../engine/registry.ts";
 import { isPlanConfigured } from "../billing/entitlements.ts";
 import { recoverJobs } from "../jobs.ts";
 import { confirmPaymentWithProvider, processSubscriptionLifecycle } from "../billing/subscriptions.ts";
@@ -64,12 +64,20 @@ const SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals
 
 function serve(files: Record<string, string>, subpath: string, opts: { sandboxed: boolean; cache: string; frameAncestors?: string }) {
   let path = decodeURIComponent(subpath).replace(/^\/+/, "");
+  // Older generated apps import "./kikoa.config.ts"; browsers cannot run .ts, so serve the JS config for it.
+  if (path === LEGACY_CONFIG) path = RESERVED_CONFIG;
   const candidates = path === "" || path.endsWith("/") ? [`${path}index.html`] : [path, `${path}.html`, `${path}/index.html`];
   let found = candidates.find((p) => p in files);
   let status = 200;
   if (!found) { found = "404.html" in files ? "404.html" : undefined; status = 404; }
   const headers: Record<string, string> = { "cache-control": opts.cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
-  if (opts.sandboxed) headers["content-security-policy"] = `${SANDBOX_CSP}${opts.frameAncestors ? `; frame-ancestors ${opts.frameAncestors}` : ""}`;
+  if (opts.sandboxed) {
+    headers["content-security-policy"] = `${SANDBOX_CSP}${opts.frameAncestors ? `; frame-ancestors ${opts.frameAncestors}` : ""}`;
+    // A CSP-sandboxed page has an opaque ("null") origin, so the browser fetches its own
+    // <script type="module">, fetch() and font requests in CORS mode. Without this header
+    // every generated app's JavaScript is blocked and nothing on the page works.
+    headers["access-control-allow-origin"] = "*";
+  }
   if (!found) return new Response("Not found", { status: 404, headers: { ...headers, "content-type": "text/plain" } });
   const ext = found.split(".").pop()!.toLowerCase();
   let content = files[found];

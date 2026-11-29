@@ -1,5 +1,5 @@
 import * as acorn from "acorn";
-import { RESERVED_CONFIG } from "./registry.ts";
+import { LEGACY_CONFIG, RESERVED_CONFIG } from "./registry.ts";
 
 export interface Check { id: string; name: string; status: "passed" | "failed" | "warning" | "skipped"; critical: boolean; detail: string; files?: string[] }
 
@@ -22,6 +22,8 @@ function localRefs(html: string) {
   }
   return refs.filter(Boolean);
 }
+
+const hint = (target: string) => target.endsWith(LEGACY_CONFIG) ? ` (import "${RESERVED_CONFIG}" from the site root instead; browsers cannot run .ts files)` : "";
 
 function resolveRef(from: string, ref: string) {
   const base = from.includes("/") ? from.slice(0, from.lastIndexOf("/") + 1) : "";
@@ -59,11 +61,11 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
   const broken: string[] = [];
   for (const p of html) for (const ref of localRefs(files[p])) {
     const target = resolveRef(p, ref);
-    if (!(target in files) && target !== RESERVED_CONFIG) broken.push(`${p} → ${ref}`);
+    if (!(target in files) && target !== RESERVED_CONFIG) broken.push(`${p} → ${ref}${hint(target)}`);
   }
   for (const p of js) {
     const re = /import\s+(?:[^'"]+from\s+)?["'](\.{1,2}\/[^"']+)["']/g; let m: RegExpExecArray | null;
-    while ((m = re.exec(files[p]))) { const t = resolveRef(p, m[1]); if (!(t in files) && t !== RESERVED_CONFIG) broken.push(`${p} → ${m[1]}`); }
+    while ((m = re.exec(files[p]))) { const t = resolveRef(p, m[1]); if (!(t in files) && t !== RESERVED_CONFIG) broken.push(`${p} → ${m[1]}${hint(t)}`); }
   }
   checks.push({ id: "references", name: "Links and asset references resolve", critical: true, status: broken.length ? "failed" : "passed",
     detail: broken.length ? `Missing targets:\n${broken.slice(0, 15).join("\n")}` : "All local links, scripts, styles and imports resolve.", files: [...new Set(broken.map((b) => b.split(" → ")[0]))] });

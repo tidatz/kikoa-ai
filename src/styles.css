@@ -1,23 +1,24 @@
 @import "tailwindcss";
 
 @theme {
-  --color-navy-950: #030820;
-  --color-navy-900: #050D27;
-  --color-navy-850: #081233;
-  --color-navy-800: #0B1840;
-  --color-navy-700: #13224F;
-  --color-navy-600: #1D2F63;
-  --color-line: #1A2A5A;
-  --color-blue: #176BFF;
-  --color-blue-600: #0F57D9;
-  --color-cyan: #20D5FF;
-  --color-muted: #9BA9C9;
-  --color-subtle: #6B7AA3;
+  --color-navy-950: #030A2E;
+  --color-navy-900: #06123F;
+  --color-navy-850: #0A1950;
+  --color-navy-800: #0E205E;
+  --color-navy-700: #15297A;
+  --color-navy-600: #1E3590;
+  --color-line: #1B2E78;
+  --color-blue: #1F6BFF;
+  --color-blue-600: #1557E0;
+  --color-cyan: #45BFFF;
+  --color-gold: #FFC21A;
+  --color-muted: #A4B3DA;
+  --color-subtle: #7183B8;
   --color-ok: #2BD97C;
   --color-warn: #FFB547;
   --color-bad: #FF5C7A;
-  --font-display: "Sora", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
@@ -26,21 +27,45 @@ body {
   @apply bg-navy-900 text-white font-sans antialiased;
   font-size: 15px;
 }
-::selection { background: #176BFF55; }
+::selection { background: #1F6BFF66; }
 h1, h2, h3, h4 { @apply font-display tracking-tight; }
 :focus-visible { outline: 2px solid var(--color-cyan); outline-offset: 2px; border-radius: 6px; }
 
+/* Deep blue hero atmosphere from the brand artwork: radial light + soft vignette. */
+.hero-bg {
+  background:
+    radial-gradient(900px 600px at 80% 10%, #1D4FE0 0%, transparent 60%),
+    radial-gradient(700px 500px at 10% 30%, #0E2C9A 0%, transparent 65%),
+    linear-gradient(180deg, #071653 0%, #050E3A 100%);
+}
+.globe {
+  background:
+    radial-gradient(circle at 65% 35%, #3A7BFF55 0%, transparent 45%),
+    radial-gradient(circle at 50% 50%, #0F2FA8 0%, #0A1E73 55%, #071552 100%);
+  box-shadow: 0 0 120px 10px #1F6BFF55, inset -30px -40px 80px #030A2E;
+}
+.globe::after {
+  content: ""; position: absolute; inset: 0; border-radius: 9999px;
+  background-image: radial-gradient(#6FA6FF33 1px, transparent 1.4px);
+  background-size: 10px 10px;
+  mask-image: radial-gradient(circle at 40% 40%, black 30%, transparent 70%);
+}
+.dots { background-image: radial-gradient(#2E6BFF 2.2px, transparent 2.6px); background-size: 22px 22px; }
+.glow-btn { box-shadow: 0 10px 40px -8px #1F6BFFAA, inset 0 1px 0 #ffffff33; }
+.prompt-shell { box-shadow: 0 20px 70px -20px #000A, 0 0 0 1px #2F55D04D, inset 0 1px 0 #ffffff14; }
+
 .grid-bg {
-  background-image: linear-gradient(to right, #13224F55 1px, transparent 1px), linear-gradient(to bottom, #13224F55 1px, transparent 1px);
+  background-image: linear-gradient(to right, #15297A55 1px, transparent 1px), linear-gradient(to bottom, #15297A55 1px, transparent 1px);
   background-size: 48px 48px;
   mask-image: radial-gradient(ellipse at 50% 0%, black 30%, transparent 75%);
 }
-.glow { box-shadow: 0 0 0 1px #176BFF33, 0 20px 60px -20px #176BFF55; }
-.scroll-thin { scrollbar-width: thin; scrollbar-color: #1D2F63 transparent; }
+.scroll-thin { scrollbar-width: thin; scrollbar-color: #1E3590 transparent; }
 .fade-in { animation: fade .35s ease both; }
 @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.rise { animation: rise .7s cubic-bezier(.2,.7,.2,1) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+.float { animation: float 6s ease-in-out infinite; }
+@keyframes float { 0%, 100% { transform: translateY(0) } 50% { transform: translateY(-10px) } }
 .pulse-dot { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1 } 50% { opacity: .35 } }
-@media (prefers-reduced-motion: reduce) { .fade-in, .pulse-dot { animation: none; } }
-.prose-kikoa p { margin: .35rem 0; }
-.prose-kikoa strong { color: white; }
+@media (prefers-reduced-motion: reduce) { .fade-in, .pulse-dot, .rise, .float { animation: none; } }

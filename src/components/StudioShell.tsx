@@ -1,18 +1,22 @@
 import { useState } from "react";
 import { NavLink, Outlet, Link, useNavigate } from "react-router";
-import { LayoutDashboard, FolderKanban, Sparkles, LayoutTemplate, Globe, Database, Rocket, CreditCard, Settings, Shield, LogOut, Menu, X, Coins } from "lucide-react";
+import { Plus, FolderKanban, LayoutTemplate, Globe, Database, Rocket, CreditCard, Settings, Shield, LogOut, Menu, X, Coins } from "lucide-react";
 import { Logo, cx, Notice } from "./ui";
 import { useAuth, isAdmin } from "../lib/auth";
 
-const NAV = [
-  { to: "/app", label: "Overview", icon: LayoutDashboard, end: true },
-  { to: "/app/projects", label: "My Projects", icon: FolderKanban, end: true },
-  { to: "/app/projects/new", label: "AI Builder", icon: Sparkles },
+type Item = { to: string; label: string; icon: any; end?: boolean };
+const BUILD: Item[] = [
+  { to: "/app", label: "New build", icon: Plus, end: true },
+  { to: "/app/projects", label: "Projects", icon: FolderKanban },
   { to: "/app/templates", label: "Templates", icon: LayoutTemplate },
-  { to: "/app/domains", label: "Domains", icon: Globe },
+];
+const CONNECT: Item[] = [
   { to: "/app/databases", label: "Databases", icon: Database },
+  { to: "/app/domains", label: "Domains", icon: Globe },
   { to: "/app/deployments", label: "Deployments", icon: Rocket },
-  { to: "/app/billing", label: "Billing & Usage", icon: CreditCard },
+];
+const ACCOUNT: Item[] = [
+  { to: "/app/billing", label: "Billing", icon: CreditCard },
   { to: "/app/settings", label: "Settings", icon: Settings },
 ];
 
@@ -20,16 +24,23 @@ export default function StudioShell() {
   const { me, logout, callbackMessage } = useAuth();
   const [open, setOpen] = useState(false);
   const nav = useNavigate();
-  const items = isAdmin(me) ? [...NAV, { to: "/app/admin", label: "Admin", icon: Shield }] : NAV;
-
-  const sidebar = (
-    <nav className="flex flex-col gap-0.5 p-3" aria-label="Studio">
+  const account = isAdmin(me) ? [...ACCOUNT, { to: "/app/admin", label: "Admin", icon: Shield }] : ACCOUNT;
+  const group = (title: string | null, items: Item[]) => (
+    <div className="mb-4">
+      {title && <p className="px-3 mb-1 text-[11px] uppercase tracking-wider text-subtle">{title}</p>}
       {items.map((i) => (
-        <NavLink key={i.to} to={i.to} end={(i as any).end} onClick={() => setOpen(false)}
-          className={({ isActive }) => cx("flex items-center gap-3 rounded-lg px-3 py-2 text-[14px] transition-colors", isActive ? "bg-blue/15 text-white" : "text-muted hover:text-white hover:bg-navy-800")}>
+        <NavLink key={i.to} to={i.to} end={i.end} onClick={() => setOpen(false)}
+          className={({ isActive }) => cx("flex items-center gap-3 rounded-xl px-3 py-2 text-[14px] transition-colors", isActive ? "bg-blue/20 text-white" : "text-muted hover:text-white hover:bg-navy-800")}>
           <i.icon className="size-[18px]" />{i.label}
         </NavLink>
       ))}
+    </div>
+  );
+  const sidebar = (
+    <nav className="flex flex-col p-3" aria-label="Studio">
+      {group(null, BUILD)}
+      {group("Connect", CONNECT)}
+      {group("Account", account)}
     </nav>
   );
 
