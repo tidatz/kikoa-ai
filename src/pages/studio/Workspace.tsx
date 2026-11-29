@@ -1,0 +1,538 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import {
+  ArrowLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
+  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, MessageSquare, PanelsTopLeft, ListChecks,
+} from "lucide-react";
+import { api, ago, fmtDate } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
+import { Badge, Button, Card, Input, Label, Logo, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
+
+type Job = { id: string; kind: string; status: string; stage: string | null; progress: number; error: string | null; events: any[]; tasks: any[] };
+
+function useJobStream(jobId: string | null, onDone: () => void) {
+  const [job, setJob] = useState<Job | null>(null);
+  const done = useRef(onDone); done.current = onDone;
+  useEffect(() => {
+    if (!jobId) { setJob(null); return; }
+    const es = new EventSource(`/api/jobs/${jobId}/stream`);
+    es.addEventListener("job", (e) => setJob(JSON.parse((e as MessageEvent).data)));
+    es.addEventListener("done", () => { es.close(); done.current(); });
+    es.onerror = () => { /* EventSource reconnects automatically */ };
+    return () => es.close();
+  }, [jobId]);
+  return job;
+}
+
+const VIEWPORTS = { desktop: "100%", tablet: "820px", mobile: "390px" } as const;
+
+export default function Workspace() {
+  const { id } = useParams();
+  const { me, refresh: refreshMe } = useAuth();
+  const toast = useToast();
+  const { data, loading, error, reload } = useApi<any>(`/projects/${id}`);
+  const { data: messages, reload: reloadMsgs } = useApi<any[]>(`/projects/${id}/messages`);
+  const { data: pricing } = useApi<any>("/estimate");
+  const [mobileTab, setMobileTab] = useState<"chat" | "files" | "preview" | "logs">("chat");
+  const [bottom, setBottom] = useState<"terminal" | "builds" | "tests" | "deploys" | "checkpoints">("tests");
+  const [openFile, setOpenFile] = useState<string | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [previewKey, setPreviewKey] = useState(0);
+  const activeJobId = data?.activeJob?.id ?? null;
+  const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
+  const job = useJobStream(activeJobId, onDone);
+
+  if (loading && !data) return <Spinner label="Opening workspace…" />;
+  if (error) return <div className="p-6"><Notice tone="bad">{error}</Notice><Link to="/app/projects" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;
+  const { project, spec, files, versions, latestTest, access } = data;
+  const canWrite = access !== "read";
+  const busy = !!activeJobId;
+  const hasFiles = files.length > 0;
+
+  const left = <LeftPanel data={data} onOpen={setOpenFile} />;
+  const center = (
+    <CenterPanel data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
+      onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
+  );
+  const right = <PreviewPanel projectId={project.id} hasFiles={hasFiles} reloadKey={previewKey} onRefresh={() => setPreviewKey((k) => k + 1)} />;
+  const bottomPanel = <BottomPanel tab={bottom} setTab={setBottom} data={data} onChanged={reload} canWrite={canWrite} toast={toast} />;
+
+  return (
+    <div className="h-screen flex flex-col bg-navy-900">
+      <header className="h-14 shrink-0 flex items-center gap-3 px-3 sm:px-4 border-b border-line bg-navy-950/60">
+        <Link to="/app/projects" aria-label="Back to projects" className="text-muted hover:text-white"><ArrowLeft className="size-5" /></Link>
+        <Link to="/app" className="hidden sm:block"><Logo size={24} word={false} /></Link>
+        <div className="min-w-0 flex-1 flex items-center gap-2">
+          <h1 className="font-semibold truncate text-[15px]">{project.name}</h1>
+          <StatusBadge status={project.status} />
+          <span className="hidden md:inline text-[12px] text-subtle">{busy ? "Working…" : versions[0] ? `Saved · checkpoint #${versions[0].number}` : hasFiles ? "Saved" : "No files yet"}</span>
+        </div>
+        <span className="hidden sm:flex items-center gap-1 text-sm text-cyan"><Coins className="size-4" />{me?.balance}</span>
+        <Button size="sm" variant="ghost" onClick={() => setSettingsOpen(true)} aria-label="Project settings"><Settings2 className="size-4" /></Button>
+        <Button size="sm" variant="outline" disabled={!hasFiles} onClick={async () => { const r = await api.post(`/projects/${project.id}/preview-url`); window.open(r.url, "_blank", "noopener"); }}><Eye className="size-4" /><span className="hidden sm:inline">Preview</span></Button>
+        <Button size="sm" disabled={!hasFiles || !canWrite || busy} onClick={() => setPublishOpen(true)}><Rocket className="size-4" /><span className="hidden sm:inline">Publish</span></Button>
+      </header>
+
+      {/* Desktop: three columns + bottom panel. Mobile: one panel at a time. */}
+      <div className="flex-1 min-h-0 hidden lg:grid lg:grid-cols-[240px_minmax(380px,1fr)_minmax(420px,1.1fr)]">
+        <div className="border-r border-line min-h-0 overflow-y-auto scroll-thin">{left}</div>
+        <div className="border-r border-line min-h-0 flex flex-col">{center}</div>
+        <div className="min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0">{right}</div>
+          <div className="h-[38%] min-h-48 border-t border-line">{bottomPanel}</div>
+        </div>
+      </div>
+      <div className="flex-1 min-h-0 lg:hidden flex flex-col">
+        <div className="flex-1 min-h-0 flex flex-col">
+          {mobileTab === "chat" && center}
+          {mobileTab === "files" && <div className="overflow-y-auto">{left}</div>}
+          {mobileTab === "preview" && right}
+          {mobileTab === "logs" && bottomPanel}
+        </div>
+        <nav className="shrink-0 grid grid-cols-4 border-t border-line bg-navy-950" aria-label="Workspace panels">
+          {([["chat", MessageSquare, "Build"], ["files", PanelsTopLeft, "Files"], ["preview", Eye, "Preview"], ["logs", ListChecks, "Logs"]] as const).map(([k, Icon, l]) => (
+            <button key={k} onClick={() => setMobileTab(k)} className={cx("py-2.5 flex flex-col items-center gap-0.5 text-[11px]", mobileTab === k ? "text-cyan" : "text-muted")}><Icon className="size-5" />{l}</button>
+          ))}
+        </nav>
+      </div>
+
+      <FileEditor projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); setPreviewKey((k) => k + 1); }} />
+      <PublishModal open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
+      <ProjectSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} project={project} spec={spec} access={access} onChanged={reload} />
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- left */
+
+function LeftPanel({ data, onOpen }: { data: any; onOpen: (p: string) => void }) {
+  const [tab, setTab] = useState<"files" | "pages" | "components" | "data">("files");
+  const files: any[] = data.files;
+  const pages = files.filter((f) => f.path.endsWith(".html"));
+  const comps = files.filter((f) => /\.(m?js|css|tsx?|jsx)$/.test(f.path));
+  const list = tab === "files" ? files : tab === "pages" ? pages : comps;
+  return (
+    <div className="flex flex-col h-full">
+      <Tabs className="px-2 pt-1" value={tab} onChange={setTab} tabs={[{ id: "files", label: "Files" }, { id: "pages", label: "Pages" }, { id: "components", label: "Code" }, { id: "data", label: "Data" }]} />
+      {tab === "data" ? (
+        <div className="p-3 space-y-4 text-sm">
+          <div>
+            <p className="text-[12px] uppercase tracking-wider text-subtle mb-2 flex items-center gap-1.5"><Database className="size-3.5" />Database</p>
+            {data.databases.length === 0 ? <p className="text-muted text-[13px]">No database. {data.project.techProfile === "static-supabase" ? <Link to="/app/databases" className="text-cyan">Connect Supabase</Link> : "This stack does not need one."}</p> :
+              data.databases.map((d: any) => <div key={d.id} className="flex justify-between py-1"><span>{d.environment}</span><StatusBadge status={d.status} /></div>)}
+            {data.databases.length > 0 && <Link to="/app/databases" className="text-cyan text-[13px]">Open database workspace →</Link>}
+          </div>
+          <div>
+            <p className="text-[12px] uppercase tracking-wider text-subtle mb-2 flex items-center gap-1.5"><Plug className="size-3.5" />Integrations</p>
+            {((data.spec?.architecture?.integrations ?? []) as any[]).length === 0 ? <p className="text-muted text-[13px]">None planned.</p> :
+              data.spec.architecture.integrations.map((i: any) => <p key={i.name} className="py-1 text-[13px]"><span className="font-medium">{i.name}</span><span className="text-muted"> — {i.approach}</span></p>)}
+            <Link to="/app/settings" className="text-cyan text-[13px]">Manage connected accounts →</Link>
+          </div>
+          <div>
+            <p className="text-[12px] uppercase tracking-wider text-subtle mb-1">Stack</p>
+            <p className="text-[13px]">{data.profile?.name}</p>
+          </div>
+        </div>
+      ) : (
+        <ul className="p-2 text-[13px] font-mono flex-1">
+          {list.length === 0 && <li className="text-muted font-sans p-2">No files yet. They appear as engineers write them.</li>}
+          {list.map((f) => (
+            <li key={f.path}><button onClick={() => onOpen(f.path)} className="w-full flex items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-navy-800 text-white/85" title={`${f.sizeBytes} bytes · ${fmtDate(f.updatedAt)}`}>
+              {f.path.endsWith(".html") ? <FileText className="size-3.5 text-cyan shrink-0" /> : <FileCode2 className="size-3.5 text-blue shrink-0" />}<span className="truncate">{f.path}</span></button></li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- center */
+
+function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast }: any) {
+  const { project, spec } = data;
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { endRef.current?.scrollIntoView({ block: "end" }); }, [messages.length, job?.events?.length]);
+  const hasFiles = data.files.length > 0;
+  const lastJob = data.jobs[0];
+  const showPlan = spec?.architecture && ["plan_ready"].includes(project.status) || (spec?.architecture && !hasFiles && !busy);
+
+  const send = async (e: FormEvent) => {
+    e.preventDefault(); if (!text.trim()) return;
+    setSending(true);
+    try { await api.post(`/projects/${project.id}/messages`, { content: text.trim() }, { idempotent: true }); setText(""); onChanged(); }
+    catch (err) { toast("bad", (err as Error).message); } finally { setSending(false); }
+  };
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-4 space-y-4">
+        {project.statusDetail && ["failed", "blocked"].includes(project.status) && <Notice tone="bad">{project.statusDetail}</Notice>}
+        {messages.map((m: any) => (
+          <div key={m.id} className={cx("fade-in max-w-[92%] rounded-xl px-4 py-3 text-[14px] leading-relaxed whitespace-pre-wrap", m.role === "user" ? "ml-auto bg-blue/20 border border-blue/30" : "bg-navy-850 border border-line")}>
+            {m.role !== "user" && <p className="text-[11px] uppercase tracking-wider text-cyan mb-1">KIKOA</p>}
+            {m.content.replace(/\*\*/g, "")}
+            <p className="text-[11px] text-subtle mt-1.5">{ago(m.createdAt)}</p>
+          </div>
+        ))}
+        {showPlan && <PlanCard data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
+        {(job || busy) && <Progress job={job} />}
+        {!busy && lastJob?.status === "failed" && lastJob.kind === "build" && canWrite && (
+          <Card className="p-4">
+            <p className="text-sm flex items-center gap-2"><AlertTriangle className="size-4 text-warn" />The last build failed: {lastJob.error}</p>
+            <Button size="sm" className="mt-3" onClick={async () => { try { await api.post(`/jobs/${lastJob.id}/resume`); onChanged(); } catch (e) { toast("bad", (e as Error).message); } }}>
+              <RotateCcw className="size-4" />Resume build ({pricing?.build ?? 3} coins, completed tasks are kept)</Button>
+          </Card>
+        )}
+        {!busy && project.status === "failed" && !spec?.architecture && canWrite && <RePlan project={project} spec={spec} pricing={pricing} onChanged={onChanged} toast={toast} />}
+        <div ref={endRef} />
+      </div>
+      {hasFiles && canWrite && (
+        <form onSubmit={send} className="shrink-0 border-t border-line p-3 bg-navy-950/40">
+          <div className="flex gap-2 items-end">
+            <Textarea rows={2} className="min-h-0" placeholder={busy ? "Wait for the current task to finish…" : "Describe a change, e.g. “Add a WhatsApp button to the contact page”"} value={text} disabled={busy}
+              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send(e as any); }} maxLength={4000} />
+            <Button type="submit" loading={sending} disabled={busy || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request"><Send className="size-4" /></Button>
+          </div>
+          <p className="text-[11px] text-subtle mt-1.5">Each change costs {pricing?.modify ?? 1} coin · only the relevant files are edited · refunded if checks fail</p>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function RePlan({ project, spec, pricing, onChanged, toast }: any) {
+  const [idea, setIdea] = useState(spec?.brief?.idea ?? project.description);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Card className="p-4 space-y-3">
+      <p className="text-sm font-medium">Planning did not complete. Adjust the description and try again.</p>
+      <Textarea rows={5} value={idea} onChange={(e) => setIdea(e.target.value)} />
+      <Button size="sm" loading={busy} onClick={async () => { setBusy(true); try { await api.post(`/projects/${project.id}/plan`, { idea }, { idempotent: true }); onChanged(); } catch (e) { toast("bad", (e as Error).message); } finally { setBusy(false); } }}>
+        Generate plan again ({pricing?.plan ?? 1} coin)</Button>
+    </Card>
+  );
+}
+
+function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast }: any) {
+  const { spec, project } = data;
+  const req = spec.requirements ?? {}; const arch = spec.architecture ?? {};
+  const [working, setWorking] = useState(false);
+  const build = async () => {
+    setWorking(true);
+    try {
+      if (spec.status !== "approved") await api.post(`/projects/${project.id}/specs/${spec.id}/approve`);
+      await api.post(`/projects/${project.id}/build`, {}, { idempotent: true });
+      onChanged();
+    } catch (e) { toast("bad", (e as Error).message); } finally { setWorking(false); }
+  };
+  return (
+    <Card className="p-4 sm:p-5 fade-in">
+      <div className="flex items-center justify-between gap-2"><h2 className="font-semibold">Project plan · v{spec.version}</h2><Badge tone={spec.status === "approved" ? "ok" : "cyan"}>{spec.status}</Badge></div>
+      <p className="text-sm text-muted mt-2">{req.summary}</p>
+      <div className="grid sm:grid-cols-2 gap-4 mt-4 text-[13px]">
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Pages</p><ul className="space-y-0.5">{(req.pages ?? []).map((p: any) => <li key={p.path}>{p.name} <span className="text-subtle font-mono">{p.path}</span></li>)}</ul></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Key features</p><ul className="space-y-0.5">{(req.features ?? []).slice(0, 8).map((f: any) => <li key={f.name}>{f.name} <span className="text-subtle">· {f.priority}</span></li>)}</ul></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
+      </div>
+      {(req.clarifications ?? []).length > 0 && (
+        <div className="mt-4 space-y-2"><p className="text-subtle uppercase tracking-wider text-[11px]">Assumptions (tell me if any are wrong)</p>
+          {req.clarifications.map((c: any, i: number) => <p key={i} className="text-[13px]"><span className="text-white">{c.question}</span> <span className="text-muted">→ default: {c.defaultAssumption}</span></p>)}</div>
+      )}
+      <details className="mt-4 text-[13px]"><summary className="cursor-pointer text-cyan">Implementation tasks ({(arch.tasks ?? []).length}) and acceptance criteria</summary>
+        <ol className="mt-2 space-y-1 list-decimal pl-5">{(arch.tasks ?? []).map((t: any) => <li key={t.seq}><span className="text-white">{t.title}</span> <span className="text-subtle">· {t.role}</span></li>)}</ol>
+        <ul className="mt-3 space-y-1 list-disc pl-5 text-muted">{(req.acceptanceCriteria ?? []).map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
+      </details>
+      {canWrite && (
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          <Button loading={working} disabled={busy || balance < (pricing?.build ?? 3)} onClick={build}><Play className="size-4" />Approve & start building</Button>
+          <span className="text-[12px] text-muted">{pricing?.build ?? 3} AI Coins · refunded if the build fails its checks</span>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Progress({ job }: { job: Job | null }) {
+  if (!job) return <Card className="p-4 text-sm text-muted flex items-center gap-2"><Loader2 className="size-4 animate-spin" />Connecting to live progress…</Card>;
+  const events = (job.events ?? []).filter((e) => e.type !== "queued").slice(-14);
+  return (
+    <Card className="p-4 fade-in">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <p className="font-medium text-sm capitalize">{job.kind} · {job.stage?.replace(/^task:\d+$/, "implementing") ?? "queued"}</p>
+        <StatusBadge status={job.status} />
+      </div>
+      <div className="h-1.5 rounded bg-navy-700 overflow-hidden"><div className="h-full bg-gradient-to-r from-blue to-cyan transition-all" style={{ width: `${job.progress}%` }} /></div>
+      {job.tasks?.length > 0 && (
+        <ul className="mt-3 space-y-1 text-[13px]">
+          {job.tasks.map((t: any) => (
+            <li key={t.id} className="flex items-center gap-2">
+              {t.status === "done" ? <CheckCircle2 className="size-4 text-ok" /> : t.status === "failed" ? <XCircle className="size-4 text-bad" /> : t.status === "running" ? <Loader2 className="size-4 animate-spin text-cyan" /> : <Circle className="size-4 text-subtle" />}
+              <span className={t.status === "pending" ? "text-muted" : ""}>{t.title}</span><span className="text-subtle text-[11px]">{t.agentRole}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ul className="mt-3 space-y-0.5 font-mono text-[12px] max-h-48 overflow-y-auto scroll-thin">
+        {events.map((e, i) => <li key={i} className={cx(e.type === "file_error" || e.type === "failed" || e.type === "task_failed" ? "text-bad" : e.type === "file" ? "text-cyan/80" : e.type === "warning" ? "text-warn" : "text-muted")}>{e.message}</li>)}
+      </ul>
+      {job.error && <p className="mt-2 text-[13px] text-bad">{job.error}</p>}
+    </Card>
+  );
+}
+
+/* ---------------------------------------------------------------- preview */
+
+function PreviewPanel({ projectId, hasFiles, reloadKey, onRefresh }: { projectId: string; hasFiles: boolean; reloadKey: number; onRefresh: () => void }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [vp, setVp] = useState<keyof typeof VIEWPORTS>("desktop");
+  const [sandbox, setSandbox] = useState<any>(null);
+  useEffect(() => {
+    if (!hasFiles) return;
+    api.post(`/projects/${projectId}/preview-url`).then((r) => { setUrl(r.url); setSandbox(r.sandboxPreview); }).catch(() => setUrl(null));
+  }, [projectId, hasFiles, reloadKey]);
+  return (
+    <div className="h-full flex flex-col">
+      <div className="h-11 shrink-0 flex items-center gap-1 px-3 border-b border-line">
+        <span className="text-[13px] font-medium mr-auto flex items-center gap-2">Live preview {url && <span className="size-1.5 rounded-full bg-ok" />}</span>
+        {([["desktop", Monitor], ["tablet", Tablet], ["mobile", Smartphone]] as const).map(([k, Icon]) => (
+          <button key={k} onClick={() => setVp(k)} aria-label={`${k} viewport`} className={cx("p-1.5 rounded", vp === k ? "bg-navy-700 text-white" : "text-muted hover:text-white")}><Icon className="size-4" /></button>
+        ))}
+        <button onClick={onRefresh} aria-label="Refresh preview" className="p-1.5 text-muted hover:text-white"><RefreshCw className="size-4" /></button>
+        {url && <a href={url} target="_blank" rel="noopener" aria-label="Open preview in new tab" className="p-1.5 text-muted hover:text-white"><ExternalLink className="size-4" /></a>}
+      </div>
+      <div className="flex-1 min-h-0 bg-navy-950 flex justify-center overflow-auto p-2">
+        {!hasFiles ? <div className="self-center text-center text-sm text-muted px-6">The preview appears once the first build writes files.</div> :
+          !url ? <Spinner /> : (
+            <iframe key={`${url}-${reloadKey}`} src={url} title="Project preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"
+              className="h-full bg-white rounded-md border border-line transition-all" style={{ width: VIEWPORTS[vp], maxWidth: "100%" }} />
+          )}
+      </div>
+      {sandbox?.url && new Date(sandbox.expiresAt) > new Date() && <p className="text-[12px] px-3 py-1.5 border-t border-line">Sandbox dev server: <a href={`https://${sandbox.url.replace(/^https?:\/\//, "")}`} target="_blank" rel="noopener" className="text-cyan">open</a> · expires {ago(sandbox.expiresAt)}</p>}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- bottom */
+
+function BottomPanel({ tab, setTab, data, onChanged, canWrite, toast }: any) {
+  return (
+    <div className="h-full flex flex-col">
+      <Tabs className="px-2 shrink-0" value={tab} onChange={setTab} tabs={[
+        { id: "tests", label: <span className="flex items-center gap-1.5"><FlaskConical className="size-3.5" />Tests</span> },
+        { id: "builds", label: <span className="flex items-center gap-1.5"><ListChecks className="size-3.5" />Build logs</span> },
+        { id: "terminal", label: <span className="flex items-center gap-1.5"><Terminal className="size-3.5" />Terminal</span> },
+        { id: "deploys", label: <span className="flex items-center gap-1.5"><Rocket className="size-3.5" />Deployments</span> },
+        { id: "checkpoints", label: <span className="flex items-center gap-1.5"><History className="size-3.5" />Checkpoints</span> },
+      ]} />
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-3 text-[13px]">
+        {tab === "tests" && <TestsTab projectId={data.project.id} toast={toast} />}
+        {tab === "builds" && <BuildsTab projectId={data.project.id} />}
+        {tab === "terminal" && <TerminalTab project={data.project} canWrite={canWrite} toast={toast} />}
+        {tab === "deploys" && <DeploysTab projectId={data.project.id} toast={toast} onChanged={onChanged} />}
+        {tab === "checkpoints" && <CheckpointsTab data={data} canWrite={canWrite} toast={toast} onChanged={onChanged} />}
+      </div>
+    </div>
+  );
+}
+
+function TestsTab({ projectId, toast }: any) {
+  const { data, reload } = useApi<any[]>(`/projects/${projectId}/tests`);
+  const [running, setRunning] = useState(false);
+  const latest = data?.[0];
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-2">
+        <p className="text-muted">{latest ? `${latest.summary} · ${ago(latest.createdAt)}` : "No test runs yet."}</p>
+        <Button size="sm" variant="outline" loading={running} onClick={async () => { setRunning(true); try { await api.post(`/projects/${projectId}/tests/run`); reload(); } catch (e) { toast("bad", (e as Error).message); } finally { setRunning(false); } }}>Run checks (free)</Button>
+      </div>
+      {latest && <ul className="space-y-1.5">{(latest.checks as any[]).map((c) => (
+        <li key={c.id} className="flex gap-2"><span className="shrink-0 w-20"><StatusBadge status={c.status} /></span><div><p className="text-white">{c.name}{c.critical && <span className="text-subtle"> · critical</span>}</p><p className="text-muted whitespace-pre-wrap font-mono text-[12px]">{c.detail}</p></div></li>
+      ))}</ul>}
+    </div>
+  );
+}
+
+function BuildsTab({ projectId }: any) {
+  const { data } = useApi<any[]>(`/projects/${projectId}/builds`);
+  const [open, setOpen] = useState<string | null>(null);
+  if (!data?.length) return <p className="text-muted">No build logs yet.</p>;
+  return <ul className="space-y-1">{data.map((b) => (
+    <li key={b.id}><button className="w-full flex justify-between gap-2 py-1 text-left hover:text-white" onClick={() => setOpen(open === b.id ? null : b.id)}>
+      <span>{b.kind.replace(/_/g, " ")} {b.command && <span className="font-mono text-subtle">· {b.command.slice(0, 60)}</span>} <span className="text-subtle">· {ago(b.createdAt)}</span></span><StatusBadge status={b.status} /></button>
+      {open === b.id && <pre className="bg-navy-950 border border-line rounded p-2 font-mono text-[12px] whitespace-pre-wrap max-h-72 overflow-auto">{b.logs || "(no output)"}</pre>}</li>
+  ))}</ul>;
+}
+
+function TerminalTab({ project, canWrite, toast }: any) {
+  const { data: status } = useApi<any>("/sandbox/status");
+  const { data: builds, reload } = useApi<any[]>(`/projects/${project.id}/builds`);
+  const [cmd, setCmd] = useState("npm test");
+  const [jobId, setJobId] = useState<string | null>(null);
+  const job = useJobStream(jobId, () => { reload(); setJobId(null); });
+  const run = async (action: string) => {
+    try {
+      const parts = cmd.trim().split(/\s+/);
+      const r = await api.post(`/projects/${project.id}/sandbox`, action === "custom" ? { action, cmd: parts[0], args: parts.slice(1) } : { action });
+      setJobId(r.jobId);
+    } catch (e) { toast("bad", (e as Error).message); }
+  };
+  const last = builds?.find((b) => b.kind === "sandbox_command");
+  if (status && !status.configured) return <Notice tone="warn">Remote sandbox execution (npm install, type-check, tests, dev server) runs in isolated Vercel Sandbox microVMs and is not configured on this KIKOA installation yet. Static projects are still checked automatically and previewed safely in your browser.</Notice>;
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1.5">
+        {["install", "typecheck", "lint", "test", "build", "preview"].map((a) => <Button key={a} size="sm" variant="outline" disabled={!canWrite || !!jobId} onClick={() => run(a)}>{a}</Button>)}
+      </div>
+      <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); run("custom"); }}>
+        <Input className="font-mono h-8" value={cmd} onChange={(e) => setCmd(e.target.value)} aria-label="Command" />
+        <Button size="sm" type="submit" disabled={!canWrite || !!jobId}>Run</Button>
+      </form>
+      {job && <p className="text-muted">{job.status} · {job.events.at(-1)?.message}</p>}
+      <pre className="bg-navy-950 border border-line rounded p-2 font-mono text-[12px] whitespace-pre-wrap min-h-24 max-h-72 overflow-auto">{last ? last.logs : "Output appears here. Commands run in an isolated sandbox, never on KIKOA servers."}</pre>
+    </div>
+  );
+}
+
+function DeploysTab({ projectId, toast, onChanged }: any) {
+  const { data, reload } = useApi<any[]>(`/projects/${projectId}/deployments`);
+  useEffect(() => {
+    if (!data?.some((d) => ["checking", "deploying", "verifying"].includes(d.status))) return;
+    const t = setTimeout(reload, 3000); return () => clearTimeout(t);
+  }, [data, reload]);
+  const [open, setOpen] = useState<string | null>(null);
+  if (!data?.length) return <p className="text-muted">No deployments yet. Use Publish to create one.</p>;
+  const decide = async (d: any, decision: "approve" | "reject") => {
+    try { await api.post(`/approvals/${d.approvalId}/decide`, { decision }); reload(); onChanged(); } catch (e) { toast("bad", (e as Error).message); }
+  };
+  return <ul className="space-y-2">{data.map((d) => (
+    <li key={d.id} className="border border-line rounded-lg p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span>{d.provider} · {d.environment} <span className="text-subtle">· {ago(d.createdAt)}</span></span>
+        <div className="flex items-center gap-2"><StatusBadge status={d.status} />
+          {d.url && d.status === "live" && <a href={d.url} target="_blank" rel="noopener" className="text-cyan">Open</a>}
+          <button className="text-muted hover:text-white" onClick={() => setOpen(open === d.id ? null : d.id)}>Logs</button></div>
+      </div>
+      {d.status === "awaiting_approval" && (
+        <div className="mt-2 flex flex-wrap items-center gap-2"><span className="text-warn">Checks passed. Approve to publish to production.</span>
+          <Button size="sm" onClick={() => decide(d, "approve")}>Approve & publish</Button><Button size="sm" variant="ghost" onClick={() => decide(d, "reject")}>Reject</Button></div>
+      )}
+      {d.status === "superseded" && d.verifiedAt && d.environment === "production" && d.provider !== "vercel" && (
+        <Button size="sm" variant="ghost" className="mt-1" onClick={async () => { if (!confirm("Restore this deployment as the live production version?")) return; try { await api.post(`/deployments/${d.id}/rollback`, { confirm: true }); reload(); } catch (e) { toast("bad", (e as Error).message); } }}><RotateCcw className="size-3.5" />Roll back to this</Button>
+      )}
+      {d.error && <p className="text-bad mt-1">{d.error}</p>}
+      {open === d.id && <pre className="mt-2 bg-navy-950 rounded p-2 font-mono text-[12px] whitespace-pre-wrap">{(d.logs as string[]).join("\n")}</pre>}
+    </li>
+  ))}</ul>;
+}
+
+function CheckpointsTab({ data, canWrite, toast, onChanged }: any) {
+  const [label, setLabel] = useState("");
+  return (
+    <div>
+      {canWrite && <form className="flex gap-2 mb-3" onSubmit={async (e) => { e.preventDefault(); try { await api.post(`/projects/${data.project.id}/checkpoints`, { label }); setLabel(""); onChanged(); } catch (err) { toast("bad", (err as Error).message); } }}>
+        <Input className="h-8" placeholder="Checkpoint name" value={label} onChange={(e) => setLabel(e.target.value)} required /><Button size="sm" type="submit"><Save className="size-3.5" />Save</Button></form>}
+      {data.versions.length === 0 ? <p className="text-muted">No checkpoints yet.</p> : <ul className="space-y-1">{data.versions.map((v: any, i: number) => (
+        <li key={v.id} className="flex items-center justify-between gap-2 py-1">
+          <span><span className="font-mono text-cyan">#{v.number}</span> {v.label} <span className="text-subtle">· {v.fileCount} files · {ago(v.createdAt)}</span></span>
+          {canWrite && i > 0 && <Button size="sm" variant="ghost" onClick={async () => { if (!confirm(`Restore checkpoint #${v.number}? Current files are kept as a checkpoint first.`)) return; try { await api.post(`/projects/${data.project.id}/checkpoints`, { label: "Before restore" }); await api.post(`/projects/${data.project.id}/versions/${v.id}/restore`); onChanged(); toast("ok", `Restored checkpoint #${v.number}`); } catch (e) { toast("bad", (e as Error).message); } }}>Restore</Button>}
+        </li>))}</ul>}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- modals */
+
+function FileEditor({ projectId, path, canWrite, onClose, onSaved }: any) {
+  const [content, setContent] = useState<string | null>(null);
+  const [orig, setOrig] = useState("");
+  const [saving, setSaving] = useState(false);
+  const toast = useToast();
+  useEffect(() => {
+    if (!path) return; setContent(null);
+    api.get(`/projects/${projectId}/files/content?path=${encodeURIComponent(path)}`).then((f) => { setContent(f.content); setOrig(f.content); }).catch((e) => toast("bad", e.message));
+  }, [path, projectId, toast]);
+  const readOnly = !canWrite || path === "kikoa.config.js";
+  return (
+    <Modal open={!!path} onClose={onClose} title={path ?? ""} wide>
+      {content === null ? <Spinner /> : (
+        <>
+          <textarea value={content} onChange={(e) => setContent(e.target.value)} readOnly={readOnly} spellCheck={false}
+            className="w-full h-[60vh] rounded-lg border border-line bg-navy-950 p-3 font-mono text-[12.5px] leading-relaxed text-white/90 focus:outline-none focus:border-blue" />
+          <div className="flex justify-between items-center mt-3">
+            <span className="text-[12px] text-subtle">{readOnly ? "Read only" : content !== orig ? "Unsaved changes" : "Saved"} · manual edits are free</span>
+            {!readOnly && <Button loading={saving} disabled={content === orig} onClick={async () => { setSaving(true); try { await api.put(`/projects/${projectId}/files`, { path, content }); setOrig(content); onSaved(); toast("ok", "File saved"); } catch (e) { toast("bad", (e as Error).message); } finally { setSaving(false); } }}>Save file</Button>}
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
+function PublishModal({ open, onClose, project, versions, latestTest, onDone }: any) {
+  const { data: caps } = useApi<any>(open ? "/capabilities" : null);
+  const [provider, setProvider] = useState("kikoa");
+  const [env, setEnv] = useState("production");
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const providers = useMemo(() => (caps?.deployProviders ?? []).filter((p: any) => !p.planned), [caps]);
+  return (
+    <Modal open={open} onClose={onClose} title="Publish project">
+      <div className="space-y-4">
+        <ol className="text-[13px] text-muted space-y-1 list-decimal pl-5">
+          <li>Validate files and run checks on checkpoint #{versions[0]?.number ?? "—"}</li><li>Build the deployment artifact{project.techProfile === "vite-react" ? " in the sandbox (type-check, lint, test, build)" : ""}</li>
+          <li>Ask for your approval (production only)</li><li>Deploy, then verify the URL responds before marking it live</li>
+        </ol>
+        {latestTest && latestTest.status === "failed" && <Notice tone="warn">The latest checks failed ({latestTest.summary}). Publishing will stop at validation until they pass.</Notice>}
+        <label className="block"><Label>Provider</Label>
+          <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
+            {providers.map((p: any) => <option key={p.id} value={p.id} disabled={!p.available}>{p.name}{p.available ? "" : " — connect in Settings"}</option>)}
+          </Select>
+          <span className="text-[12px] text-subtle">{providers.find((p: any) => p.id === provider)?.note}</span></label>
+        <label className="block"><Label>Environment</Label>
+          <Select value={env} onChange={(e) => setEnv(e.target.value)}><option value="production">Production</option><option value="preview">Preview</option></Select></label>
+        <Button className="w-full" loading={busy} onClick={async () => {
+          setBusy(true);
+          try { await api.post(`/projects/${project.id}/deployments`, { provider, environment: env }); toast("ok", env === "production" ? "Checks running — approve in Deployments when ready." : "Preview deployment started."); onDone(); }
+          catch (e) { toast("bad", (e as Error).message); } finally { setBusy(false); }
+        }}><Rocket className="size-4" />Start publishing</Button>
+      </div>
+    </Modal>
+  );
+}
+
+function ProjectSettings({ open, onClose, project, spec, access, onChanged }: any) {
+  const nav = useNavigate(); const toast = useToast();
+  const [name, setName] = useState(project.name);
+  const [repo, setRepo] = useState(project.settings?.github?.repo ?? `kikoa-${project.slug}`);
+  const [confirmName, setConfirmName] = useState("");
+  const [idea, setIdea] = useState(spec?.brief?.idea ?? "");
+  const [busy, setBusy] = useState<string | null>(null);
+  const { data: orgs } = useApi<any[]>(open ? "/orgs" : null);
+  const act = async (k: string, fn: () => Promise<any>, msg: string) => { setBusy(k); try { await fn(); toast("ok", msg); onChanged(); } catch (e) { toast("bad", (e as Error).message); } finally { setBusy(null); } };
+  return (
+    <Modal open={open} onClose={onClose} title="Project settings" wide>
+      <div className="space-y-6">
+        <section className="space-y-2"><Label>Name</Label>
+          <div className="flex gap-2"><Input value={name} onChange={(e) => setName(e.target.value)} disabled={access !== "admin"} /><Button variant="outline" disabled={access !== "admin"} loading={busy === "name"} onClick={() => act("name", () => api.patch(`/projects/${project.id}`, { name }), "Renamed")}>Save</Button></div>
+          <p className="text-[12px] text-subtle">Hosting address: /s/{project.slug}/ · your role: {access}</p></section>
+        {(orgs ?? []).length > 0 && access === "admin" && <section className="space-y-2"><Label hint="Business">Workspace</Label>
+          <Select value={project.orgId ?? ""} onChange={(e) => act("org", () => api.patch(`/projects/${project.id}`, { orgId: e.target.value || null }), "Workspace updated")}>
+            <option value="">Personal (only you)</option>{orgs!.map((o) => <option key={o.id} value={o.id}>{o.name} (shared)</option>)}</Select></section>}
+        <section className="space-y-2"><Label hint="creates a new plan version (1 coin)">Revise the specification</Label>
+          <Textarea rows={4} value={idea} onChange={(e) => setIdea(e.target.value)} />
+          <Button variant="outline" disabled={access === "read" || idea.length < 20} loading={busy === "plan"} onClick={() => act("plan", () => api.post(`/projects/${project.id}/plan`, { idea }, { idempotent: true }), "Re-planning started")}>Generate new plan</Button></section>
+        <section className="space-y-2"><Label hint="Pro and above">Sync to GitHub</Label>
+          <div className="flex gap-2"><Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/repo or repo" /><Button variant="outline" loading={busy === "gh"} onClick={() => act("gh", () => api.post(`/projects/${project.id}/github`, { repo, private: true }), "Pushed to GitHub")}>Push</Button></div>
+          {project.settings?.github && <p className="text-[12px] text-subtle">Last sync: {project.settings.github.repo} · {ago(project.settings.github.syncedAt)}</p>}</section>
+        {access === "admin" && <section className="space-y-2 border-t border-line pt-5"><Label>Delete project</Label>
+          <p className="text-[13px] text-muted">Permanently deletes files, checkpoints and history. Type <strong className="text-white">{project.name}</strong> to confirm.</p>
+          <div className="flex gap-2"><Input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} /><Button variant="danger" disabled={confirmName !== project.name} loading={busy === "del"}
+            onClick={async () => { setBusy("del"); try { await api.del(`/projects/${project.id}`, { confirmName }); nav("/app/projects"); } catch (e) { toast("bad", (e as Error).message); setBusy(null); } }}>Delete</Button></div></section>}
+      </div>
+    </Modal>
+  );
+}

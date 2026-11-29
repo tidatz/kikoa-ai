@@ -1,0 +1,146 @@
+import * as acorn from "acorn";
+import { RESERVED_CONFIG } from "./registry.ts";
+
+export interface Check { id: string; name: string; status: "passed" | "failed" | "warning" | "skipped"; critical: boolean; detail: string; files?: string[] }
+
+const SECRET_PATTERNS: [RegExp, string][] = [
+  [/service_role/i, "Supabase service-role key reference"],
+  [/sk_live_[0-9a-zA-Z]{10,}/, "live secret key"],
+  [/snp_[0-9a-zA-Z]{16,}/, "Snippe API key"],
+  [/-----BEGIN (RSA |EC )?PRIVATE KEY-----/, "private key"],
+  [/eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{20,}/, "hard-coded JWT"],
+];
+
+function localRefs(html: string) {
+  const refs: string[] = [];
+  const re = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const v = m[1].trim();
+    if (/^(https?:|\/\/|#|mailto:|tel:|data:|javascript:|sms:|whatsapp:)/i.test(v) || v.includes("${") || v === "") continue;
+    refs.push(v.split("#")[0].split("?")[0]);
+  }
+  return refs.filter(Boolean);
+}
+
+function resolveRef(from: string, ref: string) {
+  const base = from.includes("/") ? from.slice(0, from.lastIndexOf("/") + 1) : "";
+  const parts = (ref.startsWith("/") ? ref.slice(1) : base + ref).split("/");
+  const out: string[] = [];
+  for (const p of parts) { if (p === "..") out.pop(); else if (p !== "." && p !== "") out.push(p); }
+  let path = out.join("/");
+  if (path === "" || ref.endsWith("/")) path = (path ? path + "/" : "") + "index.html";
+  return path;
+}
+
+/**
+ * Deterministic quality checks — no AI tokens are spent. Generated code is parsed, never executed.
+ */
+export function runStaticChecks(files: Record<string, string>, opts: { profile: string; requiredPages?: { name: string; path?: string }[] }): Check[] {
+  const checks: Check[] = [];
+  const paths = Object.keys(files);
+  const html = paths.filter((p) => p.endsWith(".html"));
+  const js = paths.filter((p) => /\.(m?js)$/.test(p) && p !== RESERVED_CONFIG);
+  const css = paths.filter((p) => p.endsWith(".css"));
+
+  checks.push({ id: "structure", name: "Entry page present", critical: true,
+    status: files["index.html"] ? "passed" : "failed", detail: files["index.html"] ? "index.html found." : "index.html is missing." });
+
+  const structural: string[] = [];
+  for (const p of html) {
+    const c = files[p];
+    if (!/<!doctype html>/i.test(c)) structural.push(`${p}: missing <!DOCTYPE html>`);
+    if (!/<title>[^<]+<\/title>/i.test(c)) structural.push(`${p}: missing <title>`);
+    if (!/<html[^>]*\slang=/i.test(c)) structural.push(`${p}: <html> has no lang attribute`);
+  }
+  checks.push({ id: "html", name: "HTML document structure", critical: false, status: structural.length ? "warning" : "passed",
+    detail: structural.length ? structural.slice(0, 10).join("\n") : `${html.length} HTML documents are well-structured.` });
+
+  const broken: string[] = [];
+  for (const p of html) for (const ref of localRefs(files[p])) {
+    const target = resolveRef(p, ref);
+    if (!(target in files) && target !== RESERVED_CONFIG) broken.push(`${p} → ${ref}`);
+  }
+  for (const p of js) {
+    const re = /import\s+(?:[^'"]+from\s+)?["'](\.{1,2}\/[^"']+)["']/g; let m: RegExpExecArray | null;
+    while ((m = re.exec(files[p]))) { const t = resolveRef(p, m[1]); if (!(t in files) && t !== RESERVED_CONFIG) broken.push(`${p} → ${m[1]}`); }
+  }
+  checks.push({ id: "references", name: "Links and asset references resolve", critical: true, status: broken.length ? "failed" : "passed",
+    detail: broken.length ? `Missing targets:\n${broken.slice(0, 15).join("\n")}` : "All local links, scripts, styles and imports resolve.", files: [...new Set(broken.map((b) => b.split(" → ")[0]))] });
+
+  const syntax: string[] = []; const syntaxFiles: string[] = [];
+  const parse = (code: string, where: string, file: string) => {
+    try { acorn.parse(code, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true }); }
+    catch (e) { syntax.push(`${where}: ${(e as Error).message}`); syntaxFiles.push(file); }
+  };
+  for (const p of js) parse(files[p], p, p);
+  for (const p of html) {
+    const re = /<script(?![^>]*\bsrc=)([^>]*)>([\s\S]*?)<\/script>/gi; let m: RegExpExecArray | null; let i = 0;
+    while ((m = re.exec(files[p]))) { i++; if (/type=["'](?!module|text\/javascript)/i.test(m[1])) continue; if (m[2].trim()) parse(m[2], `${p} inline script #${i}`, p); }
+  }
+  checks.push({ id: "js_syntax", name: "JavaScript parses without errors", critical: true, status: syntax.length ? "failed" : "passed",
+    detail: syntax.length ? syntax.slice(0, 10).join("\n") : `${js.length} script files parsed successfully.`, files: [...new Set(syntaxFiles)] });
+
+  const cssIssues: string[] = [];
+  for (const p of css) {
+    const stripped = files[p].replace(/\/\*[\s\S]*?\*\//g, "").replace(/"(?:\\.|[^"])*"|'(?:\\.|[^'])*'/g, "");
+    let depth = 0; for (const ch of stripped) { if (ch === "{") depth++; else if (ch === "}") depth--; if (depth < 0) break; }
+    if (depth !== 0) cssIssues.push(`${p}: unbalanced braces`);
+  }
+  checks.push({ id: "css_syntax", name: "Stylesheets are balanced", critical: true, status: cssIssues.length ? "failed" : "passed",
+    detail: cssIssues.length ? cssIssues.join("\n") : `${css.length} stylesheets checked.`, files: cssIssues.map((c) => c.split(":")[0]) });
+
+  const noViewport = html.filter((p) => !/<meta[^>]+name=["']viewport["']/i.test(files[p]));
+  const allCss = css.map((p) => files[p]).join("\n") + html.map((p) => files[p]).join("\n");
+  const hasResponsive = /@media|clamp\(|minmax\(|flex-wrap|auto-fit|auto-fill|container-type/.test(allCss);
+  checks.push({ id: "responsive", name: "Responsive layout signals", critical: false,
+    status: noViewport.length || !hasResponsive ? "warning" : "passed",
+    detail: noViewport.length ? `No viewport meta tag in: ${noViewport.join(", ")}` : hasResponsive ? "Viewport meta and responsive CSS present. Visual checks on real devices are still recommended." : "No media queries or fluid layout rules found." });
+
+  const sec: string[] = [];
+  for (const p of paths) {
+    if (p === RESERVED_CONFIG) continue;
+    for (const [re, label] of SECRET_PATTERNS) if (re.test(files[p])) sec.push(`${p}: ${label}`);
+    if (/\beval\s*\(|new Function\s*\(/.test(files[p]) && /\.(m?js|html)$/.test(p)) sec.push(`${p}: dynamic code evaluation`);
+    if (/<script[^>]+src=["']http:\/\//i.test(files[p])) sec.push(`${p}: script loaded over insecure http`);
+  }
+  checks.push({ id: "security", name: "No exposed secrets or unsafe code", critical: true, status: sec.length ? "failed" : "passed",
+    detail: sec.length ? sec.join("\n") : "No secrets, eval or insecure script sources detected.", files: [...new Set(sec.map((s) => s.split(":")[0]))] });
+
+  if (opts.requiredPages?.length) {
+    const missing = opts.requiredPages.filter((pg) => pg.path && !(normalizePage(pg.path) in files));
+    checks.push({ id: "requirements", name: "Required pages implemented", critical: true, status: missing.length ? "failed" : "passed",
+      detail: missing.length ? `Missing: ${missing.map((m) => `${m.name} (${m.path})`).join(", ")}` : `${opts.requiredPages.length} planned pages exist.` });
+  }
+
+  if (opts.profile === "static-supabase") {
+    const migrations = paths.filter((p) => p.startsWith("supabase/migrations/") && p.endsWith(".sql"));
+    const sqlAll = migrations.map((p) => files[p]).join("\n");
+    const tables = [...sqlAll.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)].map((m) => m[1]);
+    const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
+    const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[\\s\\S]*?\\son\\s+(?:public\\.)?"?${t}"?`, "i").test(sqlAll));
+    const issues = [...noRls.map((t) => `${t}: RLS not enabled`), ...noPolicy.map((t) => `${t}: no access policy`)];
+    checks.push({ id: "sql_rls", name: "Database migrations enforce Row Level Security", critical: true,
+      status: !migrations.length ? "failed" : issues.length ? "failed" : "passed",
+      detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });
+  }
+
+  checks.push({ id: "browser_e2e", name: "Browser workflow tests", critical: false, status: "skipped",
+    detail: "Automated browser tests need a remote sandbox runner. Use the live preview to walk through key flows." });
+  return checks;
+}
+
+function normalizePage(p: string) {
+  let x = p.replace(/^\//, "");
+  if (x === "" || x.endsWith("/")) x += "index.html";
+  if (!/\.[a-z0-9]+$/i.test(x)) x += ".html";
+  return x;
+}
+
+export function summarize(checks: Check[]) {
+  const failedCritical = checks.filter((c) => c.status === "failed" && c.critical);
+  const failed = checks.filter((c) => c.status === "failed");
+  const status = failedCritical.length ? "failed" : failed.length || checks.some((c) => c.status === "warning") ? "partial" : "passed";
+  const passed = checks.filter((c) => c.status === "passed").length;
+  return { status, failedCritical, summary: `${passed}/${checks.filter((c) => c.status !== "skipped").length} checks passed${failedCritical.length ? `, ${failedCritical.length} critical failing` : ""}.` };
+}

@@ -1,0 +1,60 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "24"
+
+[functions]
+  node_bundler = "esbuild"
+
+# Client-side routes of the KIKOA single-page app. Scoped so /api/*, /preview/*,
+# /s/* and /_hosted/* keep reaching the Netlify Server.
+[[redirects]]
+  from = "/app"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/app/*"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/pricing"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/login"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/register"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/reset-password"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/terms"
+  to = "/index.html"
+  status = 200
+[[redirects]]
+  from = "/privacy"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    X-Frame-Options = "DENY"
+
+[dev]
+  command = "npx vite --port 5173 --strictPort"
+  targetPort = 5173
+  framework = "#custom"

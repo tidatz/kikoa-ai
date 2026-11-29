@@ -1,0 +1,238 @@
+import { and, eq, asc, desc } from "drizzle-orm";
+import { projects, projectSpecs, tasks, messages, conversations, testRuns, buildRuns, integrations } from "../../db/schema.ts";
+import { asSystem } from "../db.ts";
+import { runAi, parseJson } from "../ai/gateway.ts";
+import { ANALYST_SYSTEM, ARCHITECT_SYSTEM, ENGINEER_SYSTEM, RETRIEVAL_SYSTEM, DEBUG_SYSTEM } from "../ai/prompts.ts";
+import { getSetting } from "../settings.ts";
+import { addEvent, setStage, type JobRow } from "../jobs.ts";
+import { applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
+import { availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
+import { runStaticChecks, summarize, type Check } from "./qa.ts";
+
+type Project = typeof projects.$inferSelect;
+
+async function loadProject(id: string): Promise<Project> {
+  const [p] = await asSystem((tx) => tx.select().from(projects).where(eq(projects.id, id)));
+  if (!p) throw new Error("Project not found");
+  return p;
+}
+
+async function setProjectStatus(id: string, status: string, detail?: string | null) {
+  await asSystem((tx) => tx.update(projects).set({ status, statusDetail: detail ?? null, updatedAt: new Date() }).where(eq(projects.id, id)));
+}
+
+async function assistantSay(projectId: string, content: string, jobId: string) {
+  await asSystem(async (tx) => {
+    let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, projectId)).orderBy(asc(conversations.createdAt)).limit(1);
+    if (!conv) [conv] = await tx.insert(conversations).values({ projectId }).returning();
+    await tx.insert(messages).values({ conversationId: conv.id, projectId, role: "assistant", content, jobId });
+  });
+}
+
+async function appendMemory(projectId: string, line: string) {
+  const p = await loadProject(projectId);
+  const lines = (p.memory ? p.memory.split("\n") : []).concat(`- ${new Date().toISOString().slice(0, 10)}: ${line.replace(/\n/g, " ").slice(0, 300)}`).slice(-30);
+  await asSystem((tx) => tx.update(projects).set({ memory: lines.join("\n") }).where(eq(projects.id, projectId)));
+}
+
+async function connectedProviders(userId: string) {
+  const rows = await asSystem((tx) => tx.select({ provider: integrations.provider, scope: integrations.scope, ownerId: integrations.ownerId, status: integrations.status }).from(integrations));
+  const list = rows.filter((r: any) => r.status === "connected" && (r.scope === "platform" || r.ownerId === userId)).map((r: any) => r.provider);
+  if (process.env.VERCEL_SANDBOX_TOKEN || list.includes("vercel_sandbox")) list.push("vercel_sandbox");
+  return list as string[];
+}
+
+function specDigest(spec: any) {
+  const req = spec.requirements ?? {};
+  const arch = { ...(spec.architecture ?? {}) };
+  delete arch.tasks;
+  return JSON.stringify({ requirements: { ...req, clarifications: undefined }, architecture: arch });
+}
+
+function ctx(job: JobRow, chargeable = true) {
+  return { jobId: job.id, projectId: job.projectId ?? undefined, userId: job.userId, chargeable };
+}
+
+/* ------------------------------------------------------------------ PLAN */
+
+export async function runPlan(job: JobRow) {
+  const project = await loadProject(job.projectId!);
+  const [spec] = await asSystem((tx) => tx.select().from(projectSpecs).where(eq(projectSpecs.id, (job.input as any).specId)));
+  if (!spec) throw new Error("Specification not found");
+  await setProjectStatus(project.id, "planning");
+  const brief: any = spec.brief;
+
+  await setStage(job.id, "requirements", 10, "Product Analyst is analysing your idea");
+  const refText = (brief.references ?? []).filter((r: any) => r.text).map((r: any) => `--- Reference (${r.name}) ---\n${String(r.text).slice(0, 6000)}`).join("\n\n");
+  const analysis = await runAi({
+    route: "requirements", agentRole: "product_analyst", system: ANALYST_SYSTEM, ctx: ctx(job),
+    images: (brief.images ?? []).slice(0, 2),
+    prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\n${refText}`,
+  });
+  const requirements = parseJson(analysis.text);
+  await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
+  await asSystem((tx) => tx.update(projectSpecs).set({ requirements }).where(eq(projectSpecs.id, spec.id)));
+
+  await setStage(job.id, "architecture", 45, "Solution Architect is designing the system");
+  const limits = await getSetting("ai.limits");
+  const profiles = availableProfiles(await connectedProviders(job.userId))
+    .map((p) => ({ id: p.id, name: p.name, summary: p.summary, usable: p.usable }));
+  const arch = await runAi({
+    route: "architecture", agentRole: "solution_architect", ctx: ctx(job),
+    system: ARCHITECT_SYSTEM.replace("{MAX_TASKS}", String(limits.maxTasksPerBuild)),
+    prompt: `Technology profiles:\n${JSON.stringify(profiles)}\n\nRequirements:\n${JSON.stringify(requirements)}`,
+  });
+  const architecture = parseJson(arch.text);
+  const chosen = profiles.find((p) => p.id === architecture.techProfile && p.usable);
+  if (!chosen) {
+    architecture.rationale = `${architecture.rationale ?? ""} (KIKOA switched to static-web because "${architecture.techProfile}" is not available for this account.)`;
+    architecture.techProfile = "static-web";
+  }
+  architecture.tasks = (architecture.tasks ?? []).slice(0, limits.maxTasksPerBuild);
+  await asSystem(async (tx) => {
+    await tx.update(projectSpecs).set({ architecture }).where(eq(projectSpecs.id, spec.id));
+    await tx.update(projects).set({ projectType: requirements.projectType ?? null, techProfile: architecture.techProfile, status: "plan_ready", statusDetail: null }).where(eq(projects.id, project.id));
+  });
+  const clar = (requirements.clarifications ?? []).length;
+  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — I will use the stated defaults unless you change them.` : ""}\n\nReview the plan and press **Start building** to continue.`, job.id);
+  await appendMemory(project.id, `Plan v${spec.version} created (${architecture.techProfile}).`);
+  return { specId: spec.id };
+}
+
+/* ------------------------------------------------------------------ BUILD */
+
+async function engineerCall(job: JobRow, project: Project, instruction: string, readPaths: string[], spec: any, route: "codegen" | "debug" = "codegen", system = ENGINEER_SYSTEM) {
+  const limits = await getSetting("ai.limits");
+  const files = await asSystem((tx) => filesMap(tx, project.id));
+  const listing = Object.entries(files).map(([p, c]) => `${p} (${Buffer.byteLength(c)} B)`).join("\n") || "(empty project)";
+  let budget = limits.maxContextChars;
+  const included: string[] = [];
+  for (const p of [...new Set(readPaths)]) {
+    if (!(p in files) || p === RESERVED_CONFIG) continue;
+    const block = `--- ${p} ---\n${files[p]}`;
+    if (block.length > budget) continue;
+    budget -= block.length; included.push(block);
+  }
+  const res = await runAi({
+    route, agentRole: route === "debug" ? "debugging_engineer" : "engineer", system, ctx: ctx(job),
+    prompt: `Project: ${project.name}\nProfile: ${project.techProfile}\nShared project memory:\n${project.memory || "(none)"}\n\nSpecification:\n${specDigest(spec)}\n\nAll files:\n${listing}\n\nRelevant file contents:\n${included.join("\n\n") || "(none)"}\n\n${instruction}`,
+  });
+  const { ops, summary } = parseOps(res.text);
+  if (!ops.length) throw new Error("The engineer returned no file changes.");
+  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }));
+  for (const r of results) await addEvent(job.id, r.ok ? "file" : "file_error", `${r.op} ${r.path}${r.ok ? "" : ` — ${r.error}`}`, { path: r.path, op: r.op });
+  return { results, summary };
+}
+
+async function qualityLoop(job: JobRow, project: Project, spec: any, baseProgress: number) {
+  const limits = await getSetting("ai.limits");
+  const requiredPages = (spec.requirements?.pages ?? []).map((p: any) => ({ name: p.name, path: p.path }));
+  let checks: Check[] = [];
+  for (let round = 0; round <= limits.maxRetries; round++) {
+    await setProjectStatus(project.id, "testing");
+    await setStage(job.id, "testing", baseProgress + round * 3, round ? `QA Engineer re-running checks (round ${round + 1})` : "QA Engineer is running automated checks");
+    const started = Date.now();
+    const files = await asSystem((tx) => filesMap(tx, project.id));
+    checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages });
+    const s = summarize(checks);
+    await asSystem(async (tx) => {
+      await tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, status: s.status, checks, summary: s.summary });
+      await tx.insert(buildRuns).values({ projectId: project.id, jobId: job.id, kind: "static_check", status: s.failedCritical.length ? "failed" : "passed",
+        logs: checks.map((c) => `[${c.status.toUpperCase()}] ${c.name}\n${c.detail}`).join("\n\n"), durationMs: Date.now() - started });
+    });
+    await addEvent(job.id, "tests", s.summary, { status: s.status });
+    if (!s.failedCritical.length || round === limits.maxRetries) return { checks, ...s };
+    await setProjectStatus(project.id, "fixing");
+    await setStage(job.id, "fixing", baseProgress + round * 3 + 1, `Debugging Engineer is fixing ${s.failedCritical.length} failing check(s)`);
+    const failing = s.failedCritical.map((c) => `- ${c.name}: ${c.detail}`).join("\n");
+    const readPaths = [...new Set(s.failedCritical.flatMap((c) => c.files ?? []))];
+    if (!readPaths.length) readPaths.push("index.html");
+    try {
+      await engineerCall(job, project, `Failing checks:\n${failing}\n\nFix them now.`, readPaths, spec, "debug", DEBUG_SYSTEM);
+    } catch (e) {
+      await addEvent(job.id, "warning", `Fix attempt failed: ${(e as Error).message}`);
+    }
+  }
+  return { checks, ...summarize(checks) };
+}
+
+export async function runBuild(job: JobRow) {
+  let project = await loadProject(job.projectId!);
+  const [spec] = await asSystem((tx) => tx.select().from(projectSpecs).where(eq(projectSpecs.id, (job.input as any).specId)));
+  if (!spec || spec.status !== "approved") throw new Error("The plan must be approved before building.");
+  const arch: any = spec.architecture;
+
+  // Create tasks once; on resume, completed tasks are skipped.
+  let taskRows = await asSystem((tx) => tx.select().from(tasks).where(eq(tasks.jobId, job.id)).orderBy(asc(tasks.seq)));
+  if (!taskRows.length) {
+    taskRows = await asSystem((tx) => tx.insert(tasks).values((arch.tasks ?? []).map((t: any, i: number) => ({
+      projectId: project.id, jobId: job.id, seq: i + 1, agentRole: t.role ?? "frontend", title: t.title, description: t.description ?? "", files: t.files ?? [],
+    }))).returning());
+  }
+  const total = taskRows.length || 1;
+  const started = Date.now();
+  const limits = await getSetting("ai.limits");
+  for (const [i, t] of taskRows.entries()) {
+    if (t.status === "done") continue;
+    if (Date.now() - started > limits.jobTimeoutMinutes * 60_000) throw new Error("Build time limit reached. Resume to continue the remaining tasks.");
+    await setProjectStatus(project.id, t.agentRole === "integration" ? "integrating" : "building", t.title);
+    await setStage(job.id, `task:${t.seq}`, 5 + (i / total) * 70, `${roleLabel(t.agentRole)}: ${t.title}`);
+    await asSystem((tx) => tx.update(tasks).set({ status: "running", updatedAt: new Date() }).where(eq(tasks.id, t.id)));
+    try {
+      project = await loadProject(project.id);
+      const { results, summary } = await engineerCall(job, project,
+        `Your task (${t.agentRole}) #${t.seq}/${total}: ${t.title}\n${t.description}\nFiles for this task: ${(t.files as string[]).join(", ")}\nImplement it completely now.`,
+        [...(t.files as string[]), "styles.css", "index.html"], spec);
+      await asSystem((tx) => tx.update(tasks).set({ status: "done", result: { summary, files: results }, updatedAt: new Date() }).where(eq(tasks.id, t.id)));
+      if (summary) await appendMemory(project.id, summary);
+    } catch (e) {
+      await asSystem((tx) => tx.update(tasks).set({ status: "failed", result: { error: (e as Error).message }, updatedAt: new Date() }).where(eq(tasks.id, t.id)));
+      await addEvent(job.id, "task_failed", `${t.title}: ${(e as Error).message}`);
+    }
+  }
+  project = await loadProject(project.id);
+  const qa = await qualityLoop(job, project, spec, 80);
+  const version = await asSystem((tx) => createCheckpoint(tx, project.id, `Build from plan v${spec.version}`, job.id));
+  const failedTasks = (await asSystem((tx) => tx.select().from(tasks).where(and(eq(tasks.jobId, job.id), eq(tasks.status, "failed"))))).length;
+  const ok = !qa.failedCritical.length && failedTasks === 0;
+  await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : `${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""}`);
+  await assistantSay(project.id, ok
+    ? `Build complete and checks passed (${qa.summary}). Checkpoint #${version.number} saved. Open the preview, request changes, or publish.`
+    : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Your coins for this build were refunded. Describe what to fix, or press Resume to retry.`, job.id);
+  return { ok, versionId: version.id, tests: qa.summary, error: ok ? undefined : qa.summary };
+}
+
+const roleLabel = (r: string) => ({ frontend: "Frontend Engineer", backend: "Backend Engineer", database: "Database Engineer", integration: "Integration Engineer" } as any)[r] ?? "Engineer";
+
+/* ------------------------------------------------------------------ MODIFY */
+
+export async function runModify(job: JobRow) {
+  let project = await loadProject(job.projectId!);
+  const instruction = String((job.input as any).message);
+  const [spec] = await asSystem((tx) => tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1));
+  const files = await asSystem((tx) => filesMap(tx, project.id));
+  const limits = await getSetting("ai.limits");
+  const totalChars = Object.values(files).reduce((s, c) => s + c.length, 0);
+  let read: string[];
+  await setProjectStatus(project.id, "building", instruction.slice(0, 120));
+  if (totalChars <= limits.maxContextChars * 0.6) {
+    read = Object.keys(files); // small project: no retrieval call needed
+  } else {
+    await setStage(job.id, "retrieval", 10, "Selecting the files relevant to your change");
+    const r = await runAi({
+      route: "retrieval", agentRole: "context_retriever", system: RETRIEVAL_SYSTEM, ctx: ctx(job),
+      prompt: `Change request: ${instruction}\n\nFiles:\n${Object.entries(files).map(([p, c]) => `${p} (${c.length} chars) — ${c.slice(0, 80).replace(/\s+/g, " ")}`).join("\n")}`,
+    });
+    read = (parseJson(r.text).read ?? []).slice(0, 8);
+  }
+  await setStage(job.id, "editing", 30, "Engineer is applying targeted edits");
+  const { summary } = await engineerCall(job, project, `Change request from the customer:\n${instruction}\n\nMake the smallest complete change. Prefer PATCH edits.`, read, spec ?? {});
+  project = await loadProject(project.id);
+  const qa = await qualityLoop(job, project, spec ?? {}, 70);
+  const version = await asSystem((tx) => createCheckpoint(tx, project.id, `Change: ${instruction.slice(0, 100)}`, job.id));
+  const ok = !qa.failedCritical.length;
+  await appendMemory(project.id, `Change: ${instruction.slice(0, 120)} → ${summary}`);
+  await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : qa.summary);
+  await assistantSay(project.id, ok ? `${summary || "Change applied."}\n\nChecks: ${qa.summary} Checkpoint #${version.number} saved.` : `I applied the change but checks still fail: ${qa.summary} Coins were refunded. You can restore checkpoint #${version.number - 1} or describe a fix.`, job.id);
+  return { ok, versionId: version.id, error: ok ? undefined : qa.summary };
+}

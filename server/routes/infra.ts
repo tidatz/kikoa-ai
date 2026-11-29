@@ -1,0 +1,532 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  approvals, deployments, projects, projectVersions, databases, databaseMigrations, domains, dnsRecords, integrations,
+  organizations, organizationMembers, profiles,
+} from "../../db/schema.ts";
+import { asSystem, asUser } from "../db.ts";
+import { body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
+import { userOf, type AuthUser } from "../auth.ts";
+import { projectFor, createApproval, recordInstantApproval } from "../access.ts";
+import { enqueueJob } from "../jobs.ts";
+import { entitlements, hasFeature } from "../billing/entitlements.ts";
+import { latestVersion } from "../engine/files.ts";
+import { DEPLOY_PROVIDERS, availableProfiles, TECH_PROFILES } from "../engine/registry.ts";
+import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../infra/deploy.ts";
+import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
+import { verifyDatabase } from "../worker.ts";
+import {
+  apexOf, validHostname, requiredRecords, routingTarget, verifyRecord, checkTls, cloudflareZone,
+  planCloudflareChanges, applyCloudflareChanges,
+} from "../infra/dns.ts";
+import { saveIntegration, publicIntegration, USER_PROVIDERS } from "../infra/integrations.ts";
+import { randomToken, sha256 } from "../crypto.ts";
+import { getSetting } from "../settings.ts";
+import { rateLimit } from "../ratelimit.ts";
+import { audit } from "../audit.ts";
+
+type Env = { Variables: { user: AuthUser } };
+export const infraRoutes = new Hono<Env>();
+const origin = (c: any) => new URL(c.req.url).origin;
+
+/* ---------------------------------------------------------------- capabilities */
+
+infraRoutes.get("/capabilities", async (c) => {
+  const u = userOf(c);
+  const rows = await asSystem((tx) => tx.select({ provider: integrations.provider, scope: integrations.scope, ownerId: integrations.ownerId, status: integrations.status }).from(integrations));
+  const connected = rows.filter((r: any) => r.status === "connected" && (r.scope === "platform" || r.ownerId === u.id)).map((r: any) => r.provider);
+  return ok(c, {
+    profiles: availableProfiles(connected),
+    deployProviders: DEPLOY_PROVIDERS.map((d) => ({ ...d, available: !(d as any).planned && d.requires.every((r) => connected.includes(r)) })),
+    dnsProviders: [{ id: "manual", name: "Manual DNS", available: true }, { id: "cloudflare", name: "Cloudflare DNS", available: connected.includes("cloudflare") }],
+    databaseProviders: [{ id: "supabase", name: "Supabase PostgreSQL", available: connected.includes("supabase") }],
+    registrar: { available: false, note: "KIKOA is not a domain registrar. Buy a domain from any registrar, then connect it here." },
+    connected,
+  });
+});
+
+/* ---------------------------------------------------------------- deployments */
+
+infraRoutes.get("/deployments", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, (tx) => tx.select({ d: deployments, projectName: projects.name }).from(deployments)
+    .innerJoin(projects, eq(projects.id, deployments.projectId)).orderBy(desc(deployments.createdAt)).limit(100));
+  return ok(c, list.map((r: any) => ({ ...r.d, projectName: r.projectName })));
+});
+
+infraRoutes.get("/projects/:id/deployments", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, c.req.param("id"));
+    return tx.select().from(deployments).where(eq(deployments.projectId, c.req.param("id"))).orderBy(desc(deployments.createdAt)).limit(50);
+  });
+  return ok(c, list);
+});
+
+infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ provider: z.enum(["kikoa", "netlify", "vercel"]), environment: z.enum(["preview", "production"]), versionId: z.string().uuid().optional() }));
+  const dep = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const ent = await entitlements(tx, u.id);
+    if (input.provider !== "kikoa" && !hasFeature(ent, "deployments")) throw payment("External deployment providers are included from the Starter package.");
+    if (input.provider !== "kikoa") {
+      const [i] = await tx.select().from(integrations).where(and(eq(integrations.ownerId, u.id), eq(integrations.provider, input.provider), eq(integrations.status, "connected")));
+      if (!i) throw bad(`Connect ${input.provider} in Settings → Integrations first.`);
+    }
+    if (project.techProfile === "vite-react" && input.provider === "kikoa") throw bad("React + Vite projects deploy through Netlify or Vercel (they need a build step).");
+    const version = input.versionId
+      ? (await tx.select().from(projectVersions).where(and(eq(projectVersions.id, input.versionId), eq(projectVersions.projectId, project.id))))[0]
+      : await latestVersion(tx, project.id);
+    if (!version) throw bad("Build the project first; there is no checkpoint to deploy.");
+    const [d] = await tx.insert(deployments).values({ projectId: project.id, userId: u.id, versionId: version.id, provider: input.provider, environment: input.environment, status: "checking",
+      logs: [`${new Date().toISOString()} Deployment requested for checkpoint #${version.number}`] }).returning();
+    if (input.environment === "production") {
+      const ap = await asSystem((stx) => createApproval(stx, { userId: u.id, projectId: project.id, kind: "production_deploy",
+        summary: `Publish "${project.name}" checkpoint #${version.number} to production on ${input.provider}`, payload: { deploymentId: d.id, versionId: version.id, provider: input.provider } }));
+      await tx.update(deployments).set({ approvalId: ap.id }).where(eq(deployments.id, d.id));
+    }
+    return d;
+  });
+  const { job } = await enqueueJob({ userId: u.id, projectId: dep.projectId, kind: "deploy", input: { deploymentId: dep.id, origin: origin(c) }, coins: 0, reason: "Deploy", origin: origin(c) });
+  return ok(c, { deployment: dep, jobId: job.id }, 202);
+});
+
+infraRoutes.post("/deployments/:id/rollback", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ confirm: z.literal(true) }));
+  void input;
+  const target = await asUser(u.id, async (tx) => {
+    const [d] = await tx.select().from(deployments).where(eq(deployments.id, c.req.param("id")));
+    if (!d) throw notFound("Deployment");
+    await projectFor(tx, u.id, d.projectId, "write");
+    if (!["superseded", "live"].includes(d.status) || d.environment !== "production" || !d.verifiedAt) throw bad("Only previously verified production deployments can be restored.");
+    return d;
+  });
+  if (target.provider === "netlify") await rollbackNetlify(u.id, target.providerSiteId!, target.providerDeployId!);
+  else if (target.provider === "vercel") throw bad("Vercel rollback: promote this deployment from your Vercel dashboard (API promotion is not implemented yet).");
+  await asSystem(async (tx) => {
+    await recordInstantApproval(tx, { userId: u.id, projectId: target.projectId, kind: "production_deploy", summary: `Rollback to deployment ${target.id}`, payload: { rollback: target.id } });
+    await tx.update(deployments).set({ status: "superseded" }).where(and(eq(deployments.projectId, target.projectId), eq(deployments.provider, target.provider), eq(deployments.environment, "production"), eq(deployments.status, "live")));
+    await tx.update(deployments).set({ status: "live", logs: [...(target.logs as string[]), `${new Date().toISOString()} Restored as live (rollback)`] }).where(eq(deployments.id, target.id));
+  });
+  await audit({ actorId: u.id, action: "deployment.rollback", targetType: "deployment", targetId: target.id });
+  return ok(c, { rolledBackTo: target.id });
+});
+
+/* ---------------------------------------------------------------- approvals */
+
+infraRoutes.get("/approvals", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, (tx) => tx.select().from(approvals).where(eq(approvals.userId, u.id)).orderBy(desc(approvals.createdAt)).limit(50));
+  return ok(c, list.map((a: any) => ({ ...a, status: a.status === "pending" && new Date(a.expiresAt) < new Date() ? "expired" : a.status })));
+});
+
+infraRoutes.post("/approvals/:id/decide", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ decision: z.enum(["approve", "reject"]) }));
+  const ap = await asUser(u.id, async (tx) => {
+    const [a] = await tx.select().from(approvals).where(eq(approvals.id, c.req.param("id")));
+    if (!a || a.userId !== u.id) throw notFound("Approval");
+    if (a.status !== "pending") throw conflict(`This approval is already ${a.status}.`);
+    if (new Date(a.expiresAt) < new Date()) throw conflict("This approval expired. Start the action again.");
+    return a;
+  });
+  await asSystem((tx) => tx.update(approvals).set({ status: input.decision === "approve" ? "approved" : "rejected", decidedAt: new Date() }).where(eq(approvals.id, ap.id)));
+  await audit({ actorId: u.id, action: `approval.${input.decision}`, targetType: "approval", targetId: ap.id, metadata: { kind: ap.kind } });
+  const p: any = ap.payload;
+  if (input.decision === "reject") {
+    if (ap.kind === "production_deploy" && p.deploymentId) await asSystem((tx) => tx.update(deployments).set({ status: "failed", error: "Production approval rejected" }).where(eq(deployments.id, p.deploymentId)));
+    if (ap.kind === "paid_service" && p.databaseId) await asSystem((tx) => tx.delete(databases).where(and(eq(databases.id, p.databaseId), eq(databases.status, "requested"))));
+    return ok(c, { status: "rejected" });
+  }
+  let jobId: string | null = null;
+  if (ap.kind === "production_deploy" && p.deploymentId) {
+    jobId = (await enqueueJob({ userId: u.id, projectId: ap.projectId, kind: "deploy", input: { deploymentId: p.deploymentId, origin: origin(c) }, coins: 0, reason: "Deploy", origin: origin(c) })).job.id;
+  } else if (ap.kind === "paid_service" && p.databaseId) {
+    jobId = (await enqueueJob({ userId: u.id, projectId: ap.projectId, kind: "db_provision", input: { databaseId: p.databaseId, organizationId: p.organizationId, region: p.region }, coins: 0, reason: "Provision database", origin: origin(c) })).job.id;
+  } else if (ap.kind === "destructive_migration" && p.databaseId) {
+    jobId = (await enqueueJob({ userId: u.id, projectId: ap.projectId, kind: "db_migrate", input: { databaseId: p.databaseId, approvalId: ap.id }, coins: 0, reason: "Migrate database", origin: origin(c) })).job.id;
+  }
+  return ok(c, { status: "approved", jobId });
+});
+
+/* ---------------------------------------------------------------- databases */
+
+infraRoutes.get("/databases", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, (tx) => tx.select({
+    id: databases.id, projectId: databases.projectId, projectName: projects.name, provider: databases.provider, environment: databases.environment, name: databases.name,
+    status: databases.status, externalRef: databases.externalRef, region: databases.region, apiUrl: databases.apiUrl, verifiedAt: databases.verifiedAt, lastError: databases.lastError, createdAt: databases.createdAt,
+  }).from(databases).innerJoin(projects, eq(projects.id, databases.projectId)).orderBy(desc(databases.createdAt)));
+  return ok(c, list);
+});
+
+infraRoutes.get("/supabase/organizations", async (c) => {
+  const u = userOf(c);
+  const orgs = await supabase.organizations(u.id);
+  return ok(c, (orgs ?? []).map((o: any) => ({ id: o.id, name: o.name })));
+});
+
+infraRoutes.post("/projects/:id/databases", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({
+    environment: z.enum(["development", "production"]), mode: z.enum(["create", "existing"]),
+    organizationId: z.string().max(100).optional(), region: z.string().regex(/^[a-z]{2}-[a-z]+-\d$/).optional(), projectRef: z.string().regex(/^[a-z0-9]{20}$/).optional(),
+  }));
+  const res = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "admin");
+    const ent = await entitlements(tx, u.id);
+    if (!hasFeature(ent, "database")) throw payment("Database integration is included from the Starter package.");
+    const [exists] = await tx.select().from(databases).where(and(eq(databases.projectId, project.id), eq(databases.environment, input.environment)));
+    if (exists) throw conflict(`A ${input.environment} database already exists for this project.`);
+    const [db] = await tx.insert(databases).values({ projectId: project.id, environment: input.environment, name: `kikoa-${project.slug}-${input.environment === "production" ? "prod" : "dev"}`.slice(0, 60),
+      status: input.mode === "existing" ? "provisioning" : "requested", externalRef: input.projectRef ?? null }).returning();
+    if (input.mode === "create") {
+      if (!input.organizationId) throw bad("Choose the Supabase organization.");
+      const ap = await asSystem((stx) => createApproval(stx, { userId: u.id, projectId: project.id, kind: "paid_service",
+        summary: `Create Supabase project "${db.name}" (${input.region ?? "eu-central-1"}) in your Supabase organization. Supabase may bill your account depending on your Supabase plan.`,
+        payload: { databaseId: db.id, organizationId: input.organizationId, region: input.region ?? "eu-central-1" } }));
+      return { database: db, approvalId: ap.id };
+    }
+    return { database: db, approvalId: null };
+  });
+  if (input.mode === "existing") {
+    try { await verifyDatabase(u.id, res.database.id); }
+    catch (e) {
+      await asSystem((tx) => tx.update(databases).set({ status: "failed", lastError: (e as Error).message.slice(0, 300) }).where(eq(databases.id, res.database.id)));
+      throw e;
+    }
+  }
+  return ok(c, res, 201);
+});
+
+async function dbFor(userId: string, id: string, need: "read" | "write" | "admin" = "read") {
+  return asUser(userId, async (tx) => {
+    const [d] = await tx.select().from(databases).where(eq(databases.id, id));
+    if (!d) throw notFound("Database");
+    await projectFor(tx, userId, d.projectId, need);
+    return d;
+  });
+}
+
+infraRoutes.post("/databases/:id/verify", async (c) => {
+  const u = userOf(c);
+  const d = await dbFor(u.id, c.req.param("id"), "write");
+  if (!d.externalRef) throw bad("This database has not been created yet.");
+  try { await verifyDatabase(u.id, d.id); }
+  catch (e) {
+    await asSystem((tx) => tx.update(databases).set({ status: "failed", lastError: (e as Error).message.slice(0, 300) }).where(eq(databases.id, d.id)));
+    throw e;
+  }
+  return ok(c, { verified: true });
+});
+
+infraRoutes.get("/databases/:id", async (c) => {
+  const u = userOf(c);
+  const d = await dbFor(u.id, c.req.param("id"));
+  const migrations = await asUser(u.id, (tx) => tx.select().from(databaseMigrations).where(eq(databaseMigrations.databaseId, d.id)).orderBy(desc(databaseMigrations.createdAt)));
+  let schema: any = null, health: any = null, backups: any = null, error: string | null = null;
+  if (d.status === "active") {
+    try {
+      const [r] = await supabase.query(u.id, d.externalRef!, INTROSPECT_SQL);
+      schema = r?.schema ?? null;
+      health = await supabase.health(u.id, d.externalRef!).catch(() => null);
+      backups = await supabase.backups(u.id, d.externalRef!).catch((e: Error) => ({ error: e.message }));
+    } catch (e) { error = (e as Error).message; }
+  }
+  const { secretsEnc, ...safe } = d;
+  void secretsEnc;
+  return ok(c, { database: safe, migrations, schema, health, backups, error, connection: d.status === "active" ? { restUrl: `${d.apiUrl}/rest/v1`, authUrl: `${d.apiUrl}/auth/v1`, anonKey: d.anonKey, note: "The service-role key and database password are stored encrypted on the server and are never shown." } : null });
+});
+
+infraRoutes.post("/databases/:id/migrate", async (c) => {
+  const u = userOf(c);
+  const d = await dbFor(u.id, c.req.param("id"), "admin");
+  if (d.status !== "active") throw bad("The database must be active and verified first.");
+  const { job } = await enqueueJob({ userId: u.id, projectId: d.projectId, kind: "db_migrate", input: { databaseId: d.id }, coins: 0, reason: "Migrate", origin: origin(c) });
+  return ok(c, { jobId: job.id }, 202);
+});
+
+infraRoutes.post("/databases/:id/destructive-approval", async (c) => {
+  const u = userOf(c);
+  const d = await dbFor(u.id, c.req.param("id"), "admin");
+  const pending = await asUser(u.id, (tx) => tx.select().from(databaseMigrations).where(and(eq(databaseMigrations.databaseId, d.id), eq(databaseMigrations.status, "pending"), eq(databaseMigrations.destructive, true))));
+  if (!pending.length) throw bad("No destructive migration is waiting.");
+  const ap = await asSystem((tx) => createApproval(tx, { userId: u.id, projectId: d.projectId, kind: "destructive_migration",
+    summary: `Apply destructive migration(s) ${pending.map((m: any) => m.name).join(", ")} to the ${d.environment} database. Data may be permanently removed.`, payload: { databaseId: d.id, migrations: pending.map((m: any) => m.name) } }));
+  return ok(c, { approvalId: ap.id });
+});
+
+/* ---------------------------------------------------------------- domains & DNS */
+
+async function targetFor(userId: string, projectId: string | null, siteHost: string) {
+  if (!projectId) return { provider: "kikoa", ...routingTarget("kikoa", siteHost) };
+  const [live] = await asUser(userId, (tx) => tx.select().from(deployments).where(and(eq(deployments.projectId, projectId), eq(deployments.environment, "production"), eq(deployments.status, "live"))).orderBy(desc(deployments.createdAt)).limit(1));
+  const provider = live?.provider ?? "kikoa";
+  const host = provider === "netlify" && live?.url ? new URL(live.url).host : siteHost;
+  return { provider, ...routingTarget(provider, host) };
+}
+
+async function appHost(c: any) {
+  const hosting = await getSetting("platform.hosting");
+  return hosting.appHosts?.[0] ?? new URL(c.req.url).host;
+}
+
+infraRoutes.get("/domains", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, async (tx) => {
+    const ds = await tx.select().from(domains).where(eq(domains.ownerId, u.id)).orderBy(desc(domains.createdAt));
+    const recs = ds.length ? await tx.select().from(dnsRecords).where(inArray(dnsRecords.domainId, ds.map((d: any) => d.id))) : [];
+    return ds.map((d: any) => ({ ...d, records: recs.filter((r: any) => r.domainId === d.id) }));
+  });
+  return ok(c, list);
+});
+
+infraRoutes.post("/domains", rateLimit("domains", 10, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ hostname: z.string().trim().toLowerCase().max(253), projectId: z.string().uuid() }));
+  const host = input.hostname.replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/\.$/, "");
+  if (!validHostname(host)) throw bad("Enter a valid domain name like example.co.tz or www.example.com.");
+  if (host.endsWith(".netlify.app") || host.endsWith(".vercel.app")) throw bad("That hostname belongs to a hosting provider and cannot be connected.");
+  const siteHost = await appHost(c);
+  const d = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, input.projectId, "admin");
+    const ent = await entitlements(tx, u.id);
+    if (!hasFeature(ent, "custom_domains")) throw payment("Custom domains are included from the Starter package.");
+    const [taken] = await asSystem((stx) => stx.select({ id: domains.id }).from(domains).where(eq(domains.hostname, host)));
+    if (taken) throw conflict("This domain is already connected to a KIKOA account.");
+    const [d] = await tx.insert(domains).values({ ownerId: u.id, projectId: input.projectId, hostname: host, verificationToken: randomToken(16), status: "pending_dns" }).returning();
+    return d;
+  });
+  const target = await targetFor(u.id, input.projectId, siteHost);
+  const recs = requiredRecords(host, d.verificationToken, target);
+  await asUser(u.id, (tx) => tx.insert(dnsRecords).values(recs.map((r) => ({ domainId: d.id, ...r }))));
+  return ok(c, { ...d, records: recs, target }, 201);
+});
+
+async function domainFor(userId: string, id: string) {
+  const [d] = await asUser(userId, (tx) => tx.select().from(domains).where(eq(domains.id, id)));
+  if (!d) throw notFound("Domain");
+  return d;
+}
+
+/** DNS → ownership → hosting attachment → HTTPS. Connected only when everything verifies. */
+infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  const d = await domainFor(u.id, c.req.param("id"));
+  const siteHost = await appHost(c);
+  const target = await targetFor(u.id, d.projectId, siteHost);
+  // Refresh routing record in case the project moved provider.
+  const wanted = requiredRecords(d.hostname, d.verificationToken, target);
+  const existing = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
+  const results: any[] = [];
+  for (const w of wanted) {
+    let row = existing.find((r: any) => r.purpose === w.purpose);
+    if (row && (row.type !== w.type || row.value !== w.value)) {
+      await asUser(u.id, (tx) => tx.update(dnsRecords).set({ type: w.type, name: w.name, value: w.value }).where(eq(dnsRecords.id, row.id)));
+    } else if (!row) [row] = await asUser(u.id, (tx) => tx.insert(dnsRecords).values({ domainId: d.id, ...w }).returning());
+    const v = await verifyRecord(w);
+    await asUser(u.id, (tx) => tx.update(dnsRecords).set({ status: v.ok ? "verified" : v.seen.length ? "mismatch" : "required", observedValues: v.seen }).where(eq(dnsRecords.id, row.id)));
+    results.push({ ...w, ok: v.ok, seen: v.seen });
+  }
+  const ownership = results.find((r) => r.purpose === "ownership")!.ok;
+  const routing = results.find((r) => r.purpose === "routing")!.ok;
+  let hosting: { ok: boolean; message: string } = { ok: false, message: "Waiting for DNS verification." };
+  let ssl: any = { status: "pending" };
+  const now = new Date();
+  if (ownership && routing) {
+    if (target.provider === "kikoa") {
+      if (d.hostingAttachedAt) hosting = { ok: true, message: "Attached to KIKOA Hosting." };
+      else {
+        try {
+          const hostingCfg = await getSetting("platform.hosting");
+          await attachPlatformAlias(d.hostname, hostingCfg.netlifySiteId ?? process.env.SITE_ID ?? null);
+          await asSystem((tx) => recordInstantApproval(tx, { userId: u.id, projectId: d.projectId, kind: "domain_alias", summary: `Attach verified domain ${d.hostname} to KIKOA Hosting`, payload: { domainId: d.id } }));
+          await asUser(u.id, (tx) => tx.update(domains).set({ hostingAttachedAt: now }).where(eq(domains.id, d.id)));
+          hosting = { ok: true, message: "Attached to KIKOA Hosting. Certificate provisioning can take a few minutes." };
+        } catch (e) { hosting = { ok: false, message: (e as Error).message }; }
+      }
+    } else hosting = { ok: true, message: `Add ${d.hostname} as a custom domain in your ${target.provider} project as well (provider-side setting).` };
+    ssl = await checkTls(d.hostname);
+  }
+  const connected = ownership && routing && hosting.ok && ssl.status === "active";
+  const status = connected ? "connected" : ownership && routing ? "verified" : results.some((r) => r.seen.length) ? "verifying" : "pending_dns";
+  const lastCheck = { at: now.toISOString(), records: results, hosting, ssl };
+  const [updated] = await asUser(u.id, (tx) => tx.update(domains).set({
+    status, lastCheck, lastCheckedAt: now, sslStatus: ssl.status ?? "pending", sslExpiresAt: ssl.validTo ? new Date(ssl.validTo) : null,
+    ownershipVerifiedAt: ownership ? d.ownershipVerifiedAt ?? now : null, dnsVerifiedAt: routing ? d.dnsVerifiedAt ?? now : null,
+  }).where(eq(domains.id, d.id)).returning());
+  return ok(c, { domain: updated, check: lastCheck });
+});
+
+infraRoutes.get("/domains/:id/cloudflare-plan", async (c) => {
+  const u = userOf(c);
+  const d = await domainFor(u.id, c.req.param("id"));
+  const zone = await cloudflareZone(u.id, d.hostname);
+  if (!zone) throw bad(`No Cloudflare zone named ${apexOf(d.hostname)} is accessible with your token.`);
+  const recs = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
+  const changes = await planCloudflareChanges(u.id, zone.id, recs.map((r: any) => ({ type: r.type, name: r.name, value: r.value, ttl: r.ttl })));
+  const actionable = changes.filter((ch: any) => ["create", "update"].includes(ch.action));
+  const ap = actionable.length ? await asSystem((tx) => createApproval(tx, { userId: u.id, projectId: d.projectId, kind: "dns_change",
+    summary: `Apply ${actionable.length} DNS change(s) in Cloudflare zone ${zone.name} for ${d.hostname}`, payload: { domainId: d.id, zoneId: zone.id, changes: actionable } })) : null;
+  await asUser(u.id, (tx) => tx.update(domains).set({ dnsProvider: "cloudflare", cloudflareZoneId: zone.id }).where(eq(domains.id, d.id)));
+  return ok(c, { zone, changes, approvalId: ap?.id ?? null });
+});
+
+infraRoutes.post("/domains/:id/cloudflare-apply", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ approvalId: z.string().uuid() }));
+  const d = await domainFor(u.id, c.req.param("id"));
+  const [ap] = await asUser(u.id, (tx) => tx.select().from(approvals).where(eq(approvals.id, input.approvalId)));
+  if (!ap || ap.kind !== "dns_change" || (ap.payload as any).domainId !== d.id) throw notFound("Approval");
+  if (ap.status !== "pending" || new Date(ap.expiresAt) < new Date()) throw conflict("This DNS approval is no longer valid. Review the changes again.");
+  // Re-plan and require the exact same change set the user reviewed.
+  const p: any = ap.payload;
+  const recs = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
+  const fresh = (await planCloudflareChanges(u.id, p.zoneId, recs.map((r: any) => ({ type: r.type, name: r.name, value: r.value, ttl: r.ttl })))).filter((ch: any) => ["create", "update"].includes(ch.action));
+  if (sha256(JSON.stringify({ domainId: d.id, zoneId: p.zoneId, changes: fresh })) !== ap.payloadHash) throw conflict("DNS records changed since you reviewed them. Review the new plan.");
+  await asSystem((tx) => tx.update(approvals).set({ status: "approved", decidedAt: new Date() }).where(eq(approvals.id, ap.id)));
+  const applied = await applyCloudflareChanges(u.id, p.zoneId, fresh);
+  await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(eq(approvals.id, ap.id)));
+  for (const a of applied) {
+    const row = recs.find((r: any) => r.name === a.record.name && r.type === a.record.type);
+    if (row) await asUser(u.id, (tx) => tx.update(dnsRecords).set({ status: "applied", providerRecordId: a.result?.id ?? null }).where(eq(dnsRecords.id, row.id)));
+  }
+  await audit({ actorId: u.id, action: "dns.apply", targetType: "domain", targetId: d.id, metadata: { count: applied.length } });
+  return ok(c, { applied: applied.length });
+});
+
+infraRoutes.post("/domains/:id/primary", async (c) => {
+  const u = userOf(c);
+  const d = await domainFor(u.id, c.req.param("id"));
+  await asUser(u.id, async (tx) => {
+    await tx.update(domains).set({ isPrimary: false }).where(and(eq(domains.ownerId, u.id), eq(domains.projectId, d.projectId)));
+    await tx.update(domains).set({ isPrimary: true }).where(eq(domains.id, d.id));
+  });
+  return ok(c, { primary: d.hostname });
+});
+
+infraRoutes.delete("/domains/:id", async (c) => {
+  const u = userOf(c);
+  const d = await domainFor(u.id, c.req.param("id"));
+  if (d.hostingAttachedAt) {
+    const hostingCfg = await getSetting("platform.hosting");
+    await detachPlatformAlias(d.hostname, hostingCfg.netlifySiteId ?? process.env.SITE_ID ?? null).catch((e) => console.error("detach alias", e.message));
+  }
+  await asUser(u.id, (tx) => tx.delete(domains).where(eq(domains.id, d.id)));
+  await audit({ actorId: u.id, action: "domain.removed", targetType: "domain", targetId: d.id, metadata: { hostname: d.hostname } });
+  return ok(c, { removed: d.hostname, note: "DNS records at your provider were not changed. Remove them there if no longer needed." });
+});
+
+/* ---------------------------------------------------------------- user integrations */
+
+infraRoutes.get("/integrations", async (c) => {
+  const u = userOf(c);
+  const rows = await asUser(u.id, (tx) => tx.select().from(integrations).where(eq(integrations.ownerId, u.id)));
+  return ok(c, rows.map(publicIntegration));
+});
+
+const CredSchemas: Record<string, z.ZodTypeAny> = {
+  cloudflare: z.object({ token: z.string().min(20).max(200) }),
+  netlify: z.object({ token: z.string().min(20).max(200) }),
+  vercel: z.object({ token: z.string().min(10).max(200), teamId: z.string().max(100).optional() }),
+  supabase: z.object({ token: z.string().regex(/^sbp_[A-Za-z0-9]+$/, "Supabase personal access tokens start with sbp_") }),
+  github: z.object({ token: z.string().min(20).max(255) }),
+};
+
+/** Verifies credentials against the provider before storing them (encrypted). */
+async function verifyCredential(provider: string, s: any) {
+  const req = async (url: string, headers: Record<string, string>) => {
+    const r = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+    return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
+  };
+  if (provider === "cloudflare") { const r = await req("https://api.cloudflare.com/client/v4/user/tokens/verify", { authorization: `Bearer ${s.token}` }); return { ok: r.ok && r.json?.result?.status === "active", label: "Cloudflare API token" }; }
+  if (provider === "netlify") { const r = await req("https://api.netlify.com/api/v1/user", { authorization: `Bearer ${s.token}` }); return { ok: r.ok, label: r.json?.email ? "Netlify account" : "Netlify" }; }
+  if (provider === "vercel") { const r = await req("https://api.vercel.com/v2/user", { authorization: `Bearer ${s.token}` }); return { ok: r.ok, label: r.json?.user?.username ?? "Vercel" }; }
+  if (provider === "supabase") { const r = await req("https://api.supabase.com/v1/organizations", { authorization: `Bearer ${s.token}` }); return { ok: r.ok, label: `${Array.isArray(r.json) ? r.json.length : 0} Supabase organization(s)` }; }
+  if (provider === "github") { const r = await req("https://api.github.com/user", { authorization: `Bearer ${s.token}`, "user-agent": "KIKOA" }); return { ok: r.ok, label: r.json?.login ? `GitHub @${r.json.login}` : "GitHub" }; }
+  return { ok: false, label: provider };
+}
+
+infraRoutes.post("/integrations/:provider", rateLimit("integrations", 10, 60_000), async (c) => {
+  const u = userOf(c);
+  const provider = c.req.param("provider");
+  if (!CredSchemas[provider] || !(USER_PROVIDERS as readonly string[]).includes(provider)) throw bad("Unsupported integration.");
+  const s = await body(c, CredSchemas[provider]);
+  const v = await verifyCredential(provider, s);
+  if (!v.ok) throw bad(`${provider} rejected these credentials. Check the token and its permissions.`);
+  const { teamId, ...secret } = s as any;
+  const row = await saveIntegration({ scope: "user", ownerId: u.id, provider, secret, config: teamId ? { teamId } : {}, label: v.label });
+  await audit({ actorId: u.id, action: "integration.connected", targetType: "integration", targetId: row.id, metadata: { provider } });
+  return ok(c, publicIntegration(row), 201);
+});
+
+infraRoutes.delete("/integrations/:provider", async (c) => {
+  const u = userOf(c);
+  await asUser(u.id, (tx) => tx.delete(integrations).where(and(eq(integrations.ownerId, u.id), eq(integrations.provider, c.req.param("provider")), eq(integrations.scope, "user"))));
+  await audit({ actorId: u.id, action: "integration.disconnected", metadata: { provider: c.req.param("provider") } });
+  return ok(c, { disconnected: true });
+});
+
+/* ---------------------------------------------------------------- teams (Business) */
+
+infraRoutes.get("/orgs", async (c) => {
+  const u = userOf(c);
+  // RLS shows the caller only their own membership rows; member lists are loaded server-side
+  // for organizations the caller verifiably belongs to.
+  const orgs = await asUser(u.id, (tx) => tx.select().from(organizations));
+  const ids = orgs.map((o: any) => o.id);
+  const members = ids.length ? await asSystem((tx) => tx.select({ m: organizationMembers, email: profiles.email, name: profiles.fullName }).from(organizationMembers)
+    .leftJoin(profiles, eq(profiles.id, organizationMembers.userId)).where(inArray(organizationMembers.orgId, ids))) : [];
+  return ok(c, orgs.map((o: any) => ({ ...o, members: members.filter((m: any) => m.m.orgId === o.id).map((m: any) => ({ ...m.m, email: m.email, name: m.name })) })));
+});
+
+infraRoutes.post("/orgs", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ name: z.string().trim().min(2).max(80) }));
+  const org = await asUser(u.id, async (tx) => {
+    const ent = await entitlements(tx, u.id);
+    if (!hasFeature(ent, "teams")) throw payment("Team workspaces are part of the Business and Unlimited packages.");
+    const [o] = await tx.insert(organizations).values({ name: input.name, ownerId: u.id }).returning();
+    await asSystem((stx) => stx.insert(organizationMembers).values({ orgId: o.id, userId: u.id, role: "owner" }));
+    return o;
+  });
+  return ok(c, org, 201);
+});
+
+async function orgAdmin(userId: string, orgId: string) {
+  const [m] = await asSystem((tx) => tx.select().from(organizationMembers).where(and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, userId))));
+  if (!m || !["owner", "admin"].includes(m.role)) throw forbidden("Only workspace owners and admins can manage members.");
+  return m;
+}
+
+infraRoutes.post("/orgs/:id/members", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ email: z.string().email().toLowerCase(), role: z.enum(["admin", "developer", "viewer"]) }));
+  const orgId = c.req.param("id");
+  await orgAdmin(u.id, orgId);
+  const [org] = await asSystem((tx) => tx.select().from(organizations).where(eq(organizations.id, orgId)));
+  const ent = await asSystem((tx) => entitlements(tx, org.ownerId));
+  const count: any = await asSystem((tx) => tx.execute(sql`select count(*)::int n from organization_members where org_id = ${orgId}`));
+  if (Number((count.rows ?? count)[0].n) >= ent.plan.maxTeamMembers) throw payment(`This workspace's package allows ${ent.plan.maxTeamMembers} members.`);
+  const [target] = await asSystem((tx) => tx.select().from(profiles).where(eq(profiles.email, input.email)));
+  if (!target) throw bad("That person needs a KIKOA account first. Ask them to register, then add them.");
+  await asSystem((tx) => tx.insert(organizationMembers).values({ orgId, userId: target.id, role: input.role }).onConflictDoUpdate({ target: [organizationMembers.orgId, organizationMembers.userId], set: { role: input.role } }));
+  await audit({ actorId: u.id, action: "org.member_added", targetType: "organization", targetId: orgId, metadata: { member: target.id, role: input.role } });
+  return ok(c, { added: input.email });
+});
+
+infraRoutes.delete("/orgs/:id/members/:userId", async (c) => {
+  const u = userOf(c);
+  const orgId = c.req.param("id");
+  await orgAdmin(u.id, orgId);
+  const [org] = await asSystem((tx) => tx.select().from(organizations).where(eq(organizations.id, orgId)));
+  if (org.ownerId === c.req.param("userId")) throw bad("The workspace owner cannot be removed.");
+  await asSystem((tx) => tx.delete(organizationMembers).where(and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, c.req.param("userId")))));
+  await audit({ actorId: u.id, action: "org.member_removed", targetType: "organization", targetId: orgId, metadata: { member: c.req.param("userId") } });
+  return ok(c, { removed: true });
+});
+
+export const _profiles = TECH_PROFILES;

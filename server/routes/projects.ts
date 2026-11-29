@@ -1,0 +1,492 @@
+import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import { z } from "zod";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { getStore } from "@netlify/blobs";
+import {
+  projects, projectSpecs, conversations, messages, jobRuns, tasks, projectFiles, projectVersions, testRuns, buildRuns,
+  deployments, databases, domains, coinAccounts,
+} from "../../db/schema.ts";
+import { asSystem, asUser } from "../db.ts";
+import { body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
+import { userOf, type AuthUser } from "../auth.ts";
+import { projectFor, slugify } from "../access.ts";
+import { enqueueJob, triggerWorker } from "../jobs.ts";
+import { getSetting } from "../settings.ts";
+import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
+import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
+import { runStaticChecks, summarize } from "../engine/qa.ts";
+import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
+import { fetchPublicText, htmlToText } from "../infra/safe-fetch.ts";
+import { sign, randomToken } from "../crypto.ts";
+import { rateLimit } from "../ratelimit.ts";
+import { syncToGitHub } from "../infra/github.ts";
+import { sandboxStatus } from "../infra/sandbox.ts";
+import { audit } from "../audit.ts";
+
+type Env = { Variables: { user: AuthUser } };
+export const projectRoutes = new Hono<Env>();
+const origin = (c: any) => new URL(c.req.url).origin;
+const idem = (c: any) => c.req.header("idempotency-key")?.slice(0, 80) ?? null;
+
+/* ---------------------------------------------------------------- me & dashboard */
+
+projectRoutes.get("/me", async (c) => {
+  const u = userOf(c);
+  const data = await asUser(u.id, async (tx) => {
+    const ent = await entitlements(tx, u.id);
+    const [acct] = await tx.select().from(coinAccounts).where(eq(coinAccounts.userId, u.id));
+    return {
+      user: u, plan: ent.plan, planState: ent.state, subscription: ent.subscription, dailyCap: ent.dailyCap, monthlyCap: ent.monthlyCap,
+      features: ent.features, balance: acct?.balance ?? 0,
+      usedToday: await coinsUsedSince(tx, u.id, "day"),
+      usedThisPeriod: ent.subscription?.currentPeriodStart ? await coinsUsedSince(tx, u.id, new Date(ent.subscription.currentPeriodStart)) : 0,
+    };
+  });
+  return ok(c, data);
+});
+
+projectRoutes.get("/dashboard", async (c) => {
+  const u = userOf(c);
+  const data = await asUser(u.id, async (tx) => {
+    const all = await tx.select({ id: projects.id, name: projects.name, status: projects.status, statusDetail: projects.statusDetail, techProfile: projects.techProfile, updatedAt: projects.updatedAt, slug: projects.slug })
+      .from(projects).orderBy(desc(projects.updatedAt));
+    const ids = all.map((p: any) => p.id);
+    const recentJobs = ids.length ? await tx.select({ id: jobRuns.id, projectId: jobRuns.projectId, kind: jobRuns.kind, status: jobRuns.status, stage: jobRuns.stage, createdAt: jobRuns.createdAt, finishedAt: jobRuns.finishedAt, error: jobRuns.error })
+      .from(jobRuns).where(inArray(jobRuns.projectId, ids)).orderBy(desc(jobRuns.createdAt)).limit(8) : [];
+    const deps = ids.length ? await tx.select({ id: deployments.id, projectId: deployments.projectId, provider: deployments.provider, environment: deployments.environment, status: deployments.status, url: deployments.url, createdAt: deployments.createdAt })
+      .from(deployments).where(inArray(deployments.projectId, ids)).orderBy(desc(deployments.createdAt)).limit(8) : [];
+    const doms = await tx.select({ id: domains.id, hostname: domains.hostname, status: domains.status, sslStatus: domains.sslStatus, projectId: domains.projectId }).from(domains).where(eq(domains.ownerId, u.id));
+    const monthly: any = await tx.execute(sql`select to_char(date_trunc('day', created_at at time zone 'Africa/Dar_es_Salaam'), 'YYYY-MM-DD') as day, (-sum(amount))::int as coins
+      from coin_transactions where user_id = ${u.id} and type in ('charge','refund') and created_at > now() - interval '30 days' group by 1 order by 1`);
+    return {
+      projects: all.slice(0, 6), totals: {
+        projects: all.length,
+        active: all.filter((p: any) => ["planning", "plan_ready", "building", "integrating", "testing", "fixing", "ready_for_review"].includes(p.status)).length,
+        published: all.filter((p: any) => p.status === "published").length,
+      },
+      recentJobs, deployments: deps, domains: doms, usageByDay: monthly.rows ?? monthly,
+    };
+  });
+  return ok(c, data);
+});
+
+projectRoutes.get("/estimate", async (c) => {
+  const pricing = await getSetting("ai.pricing");
+  return ok(c, pricing);
+});
+
+/* ---------------------------------------------------------------- uploads */
+
+const TEXT_TYPES = ["text/plain", "text/markdown", "text/csv", "application/json", "text/html"];
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+projectRoutes.post("/uploads", rateLimit("upload", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  const form = await c.req.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!(file instanceof File)) throw bad("Attach a file in the 'file' field.");
+  const type = file.type || "application/octet-stream";
+  const isText = TEXT_TYPES.includes(type) || /\.(txt|md|csv|json)$/i.test(file.name);
+  const isImage = IMAGE_TYPES.includes(type);
+  if (!isText && !isImage && type !== "application/pdf") throw bad("Supported: images (PNG, JPEG, WebP, GIF), text, Markdown, CSV, JSON, HTML and PDF.");
+  if (file.size > (isImage ? 3_000_000 : 1_000_000)) throw bad(isImage ? "Images must be under 3 MB." : "Documents must be under 1 MB.");
+  const buf = Buffer.from(await file.arrayBuffer());
+  // Magic-number validation so the declared type matches the content.
+  if (isImage) {
+    const sig = buf.subarray(0, 12).toString("hex");
+    const okSig = sig.startsWith("89504e47") || sig.startsWith("ffd8ff") || sig.startsWith("47494638") || (sig.startsWith("52494646") && buf.subarray(8, 12).toString() === "WEBP");
+    if (!okSig) throw bad("The image file content does not match its type.");
+  }
+  if (type === "application/pdf" && buf.subarray(0, 4).toString() !== "%PDF") throw bad("The PDF file is not valid.");
+  const key = `${u.id}/${randomToken(12)}`;
+  await getStore("kikoa-uploads").set(key, new Blob([new Uint8Array(buf)]), { metadata: { name: file.name.slice(0, 120), type, size: file.size } });
+  return ok(c, { key, name: file.name, type, size: file.size, kind: isImage ? "image" : isText ? "text" : "pdf" }, 201);
+});
+
+async function resolveReferences(userId: string, refs: { key?: string; url?: string }[]) {
+  const store = getStore("kikoa-uploads");
+  const references: { name: string; text?: string; note?: string }[] = [];
+  const images: { mediaType: string; base64: string }[] = [];
+  for (const r of refs.slice(0, 6)) {
+    if (r.key) {
+      if (!r.key.startsWith(`${userId}/`)) throw forbidden();
+      const res = await store.getWithMetadata(r.key, { type: "arrayBuffer" });
+      if (!res) continue;
+      const meta: any = res.metadata;
+      const buf = Buffer.from(res.data as ArrayBuffer);
+      if (IMAGE_TYPES.includes(meta.type)) images.push({ mediaType: meta.type, base64: buf.toString("base64") });
+      else if (meta.type === "application/pdf") references.push({ name: meta.name, note: "PDF attached (text extraction is not supported yet; summarise key points in the description)." });
+      else references.push({ name: meta.name, text: meta.type === "text/html" ? htmlToText(buf.toString("utf8")) : buf.toString("utf8").slice(0, 20000) });
+    } else if (r.url) {
+      const page = await fetchPublicText(r.url, 300_000);
+      references.push({ name: page.url, text: (page.contentType.includes("html") ? htmlToText(page.text) : page.text).slice(0, 12000) });
+    }
+  }
+  return { references, images };
+}
+
+/* ---------------------------------------------------------------- projects */
+
+projectRoutes.get("/projects", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, (tx) => tx.select({
+    id: projects.id, name: projects.name, slug: projects.slug, description: projects.description, status: projects.status, statusDetail: projects.statusDetail,
+    projectType: projects.projectType, techProfile: projects.techProfile, orgId: projects.orgId, ownerId: projects.ownerId, updatedAt: projects.updatedAt, createdAt: projects.createdAt,
+  }).from(projects).orderBy(desc(projects.updatedAt)));
+  return ok(c, list);
+});
+
+const NewProject = z.object({
+  name: z.string().trim().min(2).max(80),
+  idea: z.string().trim().min(20, "Describe the idea in at least 20 characters.").max(8000),
+  projectType: z.string().max(60).optional(),
+  orgId: z.string().uuid().optional(),
+  references: z.array(z.object({ key: z.string().max(200).optional(), url: z.string().url().max(500).optional() })).max(6).default([]),
+});
+
+projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, NewProject);
+  const pricing = await getSetting("ai.pricing");
+  const { project, spec } = await asUser(u.id, async (tx) => {
+    const ent = await entitlements(tx, u.id);
+    const r: any = await tx.execute(sql`select count(*)::int as n from projects where owner_id = ${u.id}`);
+    const count = Number((r.rows ?? r)[0].n);
+    if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
+    if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
+    const [project] = await tx.insert(projects).values({
+      ownerId: u.id, orgId: input.orgId ?? null, name: input.name, slug: `${slugify(input.name)}-${randomToken(3)}`,
+      description: input.idea.slice(0, 280), status: "draft",
+    }).returning();
+    const [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
+    await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.idea });
+    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null } }).returning();
+    return { project, spec };
+  });
+  try {
+    const refs = await resolveReferences(u.id, input.references);
+    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { idea: input.idea, projectType: input.projectType ?? null, references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
+  } catch (e) {
+    await asSystem((tx) => tx.update(projects).set({ statusDetail: `Reference skipped: ${(e as Error).message}` }).where(eq(projects.id, project.id)));
+  }
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
+    .catch(async (e) => { await asSystem((tx) => tx.update(projects).set({ status: "blocked", statusDetail: (e as Error).message }).where(eq(projects.id, project.id))); throw e; });
+  return ok(c, { project, jobId: job.id }, 201);
+});
+
+projectRoutes.get("/projects/:id", async (c) => {
+  const u = userOf(c);
+  const data = await asUser(u.id, async (tx) => {
+    const { project, level } = await projectFor(tx, u.id, c.req.param("id"));
+    const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
+    const jobs = await tx.select().from(jobRuns).where(eq(jobRuns.projectId, project.id)).orderBy(desc(jobRuns.createdAt)).limit(15);
+    const files = await tx.select({ path: projectFiles.path, sizeBytes: projectFiles.sizeBytes, updatedAt: projectFiles.updatedAt }).from(projectFiles).where(eq(projectFiles.projectId, project.id)).orderBy(asc(projectFiles.path));
+    const versions = await tx.select({ id: projectVersions.id, number: projectVersions.number, label: projectVersions.label, fileCount: projectVersions.fileCount, sizeBytes: projectVersions.sizeBytes, createdAt: projectVersions.createdAt })
+      .from(projectVersions).where(eq(projectVersions.projectId, project.id)).orderBy(desc(projectVersions.number)).limit(30);
+    const [latestTest] = await tx.select().from(testRuns).where(eq(testRuns.projectId, project.id)).orderBy(desc(testRuns.createdAt)).limit(1);
+    const dbs = await tx.select({ id: databases.id, environment: databases.environment, status: databases.status, provider: databases.provider }).from(databases).where(eq(databases.projectId, project.id));
+    const activeJob = jobs.find((j: any) => ["queued", "running"].includes(j.status)) ?? null;
+    const jobTasks = activeJob ?? jobs.find((j: any) => j.kind === "build")
+      ? await tx.select().from(tasks).where(eq(tasks.jobId, (activeJob ?? jobs.find((j: any) => j.kind === "build")).id)).orderBy(asc(tasks.seq)) : [];
+    const spec2 = spec ? { ...spec, brief: { ...(spec.brief as any), images: undefined, imageCount: ((spec.brief as any).images ?? []).length } } : null;
+    return { project, access: level, spec: spec2, jobs, activeJob, tasks: jobTasks, files, versions, latestTest: latestTest ?? null, databases: dbs, profile: profileById(project.techProfile) };
+  });
+  return ok(c, data);
+});
+
+projectRoutes.patch("/projects/:id", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ name: z.string().trim().min(2).max(80).optional(), description: z.string().max(500).optional(), orgId: z.string().uuid().nullable().optional() }));
+  const p = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "admin");
+    if (input.orgId !== undefined && project.ownerId !== u.id) throw forbidden("Only the owner can move a project between workspaces.");
+    const [p] = await tx.update(projects).set({ ...input, updatedAt: new Date() }).where(eq(projects.id, project.id)).returning();
+    return p;
+  });
+  return ok(c, p);
+});
+
+projectRoutes.delete("/projects/:id", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ confirmName: z.string() }));
+  await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "admin");
+    if (project.ownerId !== u.id) throw forbidden("Only the owner can delete a project.");
+    if (input.confirmName !== project.name) throw bad("Type the project name exactly to confirm deletion.");
+    const live: any = await tx.execute(sql`select count(*)::int n from deployments where project_id = ${project.id} and status = 'live'`);
+    if (Number((live.rows ?? live)[0].n) > 0 && !c.req.query("force")) throw conflict("This project has live deployments. Unpublish them first.");
+    await tx.delete(projects).where(eq(projects.id, project.id));
+  });
+  await audit({ actorId: u.id, action: "project.deleted", targetType: "project", targetId: c.req.param("id") });
+  return ok(c, { deleted: true });
+});
+
+/* ---------------------------------------------------------------- planning & building */
+
+projectRoutes.post("/projects/:id/plan", rateLimit("ai", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ idea: z.string().trim().min(20).max(8000), projectType: z.string().max(60).optional() }));
+  const pricing = await getSetting("ai.pricing");
+  const spec = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const r: any = await tx.execute(sql`select coalesce(max(version),0)::int v from project_specs where project_id = ${project.id}`);
+    await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "draft")));
+    const [s] = await tx.insert(projectSpecs).values({ projectId: project.id, version: Number((r.rows ?? r)[0].v) + 1, brief: { idea: input.idea, projectType: input.projectType ?? null } }).returning();
+    return s;
+  });
+  const { job } = await enqueueJob({ userId: u.id, projectId: spec.projectId, kind: "plan", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.plan, reason: "Re-plan project", origin: origin(c) });
+  return ok(c, { jobId: job.id, specId: spec.id }, 202);
+});
+
+projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
+  const u = userOf(c);
+  const spec = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const [s] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.id, c.req.param("specId")), eq(projectSpecs.projectId, project.id)));
+    if (!s || !s.architecture) throw bad("This plan is not ready yet.");
+    await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved")));
+    const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date() }).where(eq(projectSpecs.id, s.id)).returning();
+    return a;
+  });
+  return ok(c, spec);
+});
+
+projectRoutes.post("/projects/:id/build", rateLimit("ai", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  const pricing = await getSetting("ai.pricing");
+  const { project, spec } = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const [spec] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved"))).orderBy(desc(projectSpecs.version)).limit(1);
+    if (!spec) throw bad("Approve the plan before building.");
+    const ent = await entitlements(tx, u.id);
+    const r: any = await tx.execute(sql`select count(*)::int n from job_runs where user_id = ${u.id} and status in ('queued','running')`);
+    if (Number((r.rows ?? r)[0].n) >= ent.plan.maxConcurrentRuns) throw payment(`Your package allows ${ent.plan.maxConcurrentRuns} concurrent run(s). Wait for the current one to finish.`);
+    return { project, spec };
+  });
+  const { job, duplicate } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "build", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.build, reason: `Build: ${project.name}`, origin: origin(c) });
+  return ok(c, { jobId: job.id, duplicate }, 202);
+});
+
+projectRoutes.get("/projects/:id/messages", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, c.req.param("id"));
+    return tx.select().from(messages).where(eq(messages.projectId, c.req.param("id"))).orderBy(asc(messages.createdAt)).limit(200);
+  });
+  return ok(c, list);
+});
+
+projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ content: z.string().trim().min(3).max(4000) }));
+  const pricing = await getSetting("ai.pricing");
+  const project = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
+    if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
+    let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, project.id)).orderBy(asc(conversations.createdAt)).limit(1);
+    if (!conv) [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
+    await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.content });
+    return project;
+  });
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { message: input.content }, idempotencyKey: idem(c), coins: pricing.modify, reason: `Change: ${input.content.slice(0, 60)}`, origin: origin(c) });
+  return ok(c, { jobId: job.id }, 202);
+});
+
+projectRoutes.get("/jobs/:jobId", async (c) => {
+  const u = userOf(c);
+  const job = await asUser(u.id, async (tx) => {
+    const [j] = await tx.select().from(jobRuns).where(eq(jobRuns.id, c.req.param("jobId")));
+    if (!j) throw notFound("Job");
+    const t = await tx.select().from(tasks).where(eq(tasks.jobId, j.id)).orderBy(asc(tasks.seq));
+    return { ...j, tasks: t };
+  });
+  return ok(c, job);
+});
+
+/** Server-sent progress stream (EventSource reconnects automatically). */
+projectRoutes.get("/jobs/:jobId/stream", async (c) => {
+  const u = userOf(c);
+  const jobId = c.req.param("jobId");
+  return streamSSE(c, async (stream) => {
+    let last = "";
+    for (let i = 0; i < 150; i++) {
+      const j = await asUser(u.id, async (tx) => {
+        const [j] = await tx.select().from(jobRuns).where(eq(jobRuns.id, jobId));
+        if (!j) return null;
+        const t = await tx.select({ id: tasks.id, seq: tasks.seq, title: tasks.title, agentRole: tasks.agentRole, status: tasks.status }).from(tasks).where(eq(tasks.jobId, j.id)).orderBy(asc(tasks.seq));
+        return { id: j.id, kind: j.kind, status: j.status, stage: j.stage, progress: j.progress, error: j.error, events: (j.events as any[]).slice(-40), tasks: t };
+      });
+      if (!j) { await stream.writeSSE({ event: "error", data: "not found" }); return; }
+      const payload = JSON.stringify(j);
+      if (payload !== last) { await stream.writeSSE({ event: "job", data: payload }); last = payload; }
+      if (!["queued", "running"].includes(j.status)) { await stream.writeSSE({ event: "done", data: j.status }); return; }
+      await stream.sleep(2000);
+    }
+  });
+});
+
+projectRoutes.post("/jobs/:jobId/resume", async (c) => {
+  const u = userOf(c);
+  const pricing = await getSetting("ai.pricing");
+  const job = await asUser(u.id, async (tx) => {
+    const [j] = await tx.select().from(jobRuns).where(eq(jobRuns.id, c.req.param("jobId")));
+    if (!j || j.userId !== u.id) throw notFound("Job");
+    if (j.kind !== "build" || j.status !== "failed") throw bad("Only failed builds can be resumed.");
+    return j;
+  });
+  // A resumed build is a new job that continues pending tasks; finished tasks are copied, not regenerated.
+  const { job: next } = await enqueueJob({
+    userId: u.id, projectId: job.projectId, kind: "build", input: job.input as any, idempotencyKey: `resume:${job.id}`, coins: pricing.build, reason: "Resume build", origin: origin(c),
+    beforeTrigger: (nextId) => asSystem(async (tx) => {
+      const done = await tx.select().from(tasks).where(eq(tasks.jobId, job.id));
+      if (done.length) {
+        await tx.insert(tasks).values(done.map((t: any) => ({ projectId: t.projectId, jobId: nextId, seq: t.seq, agentRole: t.agentRole, title: t.title, description: t.description, files: t.files,
+          status: t.status === "done" ? "done" : "pending", result: t.status === "done" ? t.result : null })));
+      }
+    }),
+  });
+  return ok(c, { jobId: next.id }, 202);
+});
+
+/* ---------------------------------------------------------------- files, checkpoints, preview */
+
+projectRoutes.get("/projects/:id/files/content", async (c) => {
+  const u = userOf(c);
+  const path = normalizePath(c.req.query("path") ?? "");
+  const f = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, c.req.param("id"));
+    const [f] = await tx.select().from(projectFiles).where(and(eq(projectFiles.projectId, c.req.param("id")), eq(projectFiles.path, path)));
+    if (!f) throw notFound("File");
+    return f;
+  });
+  return ok(c, f);
+});
+
+projectRoutes.put("/projects/:id/files", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ path: z.string().min(1).max(200), content: z.string().max(400_000) }));
+  const limits = await getSetting("ai.limits");
+  const res = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    if (normalizePath(input.path) === RESERVED_CONFIG) throw bad("kikoa.config.js is managed by KIKOA.");
+    const r = await applyOps(tx, project.id, [{ op: "write", path: input.path, content: input.content }], { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes });
+    return r;
+  });
+  return ok(c, res);
+});
+
+projectRoutes.delete("/projects/:id/files", async (c) => {
+  const u = userOf(c);
+  const path = normalizePath(c.req.query("path") ?? "");
+  const limits = await getSetting("ai.limits");
+  await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    await applyOps(tx, project.id, [{ op: "delete", path }], { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes });
+  });
+  return ok(c, { deleted: path });
+});
+
+projectRoutes.post("/projects/:id/checkpoints", async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ label: z.string().trim().min(1).max(120) }));
+  const v = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    return createCheckpoint(tx, project.id, input.label);
+  });
+  return ok(c, { id: v.id, number: v.number }, 201);
+});
+
+projectRoutes.post("/projects/:id/versions/:versionId/restore", async (c) => {
+  const u = userOf(c);
+  const v = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const active: any = await tx.execute(sql`select count(*)::int n from job_runs where project_id = ${project.id} and status in ('queued','running') and kind in ('plan','build','modify')`);
+    if (Number((active.rows ?? active)[0].n)) throw conflict("Wait for the running AI task to finish before restoring.");
+    return restoreCheckpoint(tx, project.id, c.req.param("versionId"));
+  });
+  return ok(c, { id: v.id, number: v.number });
+});
+
+projectRoutes.post("/projects/:id/preview-url", async (c) => {
+  const u = userOf(c);
+  const project = await asUser(u.id, async (tx) => (await projectFor(tx, u.id, c.req.param("id"))).project);
+  const exp = Math.floor(Date.now() / 1000) + 2 * 3600;
+  const sig = await sign("preview", `${project.id}.${exp}`);
+  return ok(c, { url: `${origin(c)}/preview/${project.id}/${exp}.${sig}/`, expiresAt: new Date(exp * 1000).toISOString(), sandboxPreview: (project.settings as any)?.sandboxPreview ?? null });
+});
+
+/* ---------------------------------------------------------------- testing, logs, sandbox */
+
+projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), async (c) => {
+  const u = userOf(c);
+  // Deterministic checks — no AI and no coins.
+  const run = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"));
+    const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
+    const files = await filesMap(tx, project.id);
+    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages: ((spec?.requirements as any)?.pages ?? []) });
+    const s = summarize(checks);
+    const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();
+    return row;
+  });
+  return ok(c, run, 201);
+});
+
+projectRoutes.get("/projects/:id/tests", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, c.req.param("id"));
+    return tx.select().from(testRuns).where(eq(testRuns.projectId, c.req.param("id"))).orderBy(desc(testRuns.createdAt)).limit(20);
+  });
+  return ok(c, list);
+});
+
+projectRoutes.get("/projects/:id/builds", async (c) => {
+  const u = userOf(c);
+  const list = await asUser(u.id, async (tx) => {
+    await projectFor(tx, u.id, c.req.param("id"));
+    return tx.select().from(buildRuns).where(eq(buildRuns.projectId, c.req.param("id"))).orderBy(desc(buildRuns.createdAt)).limit(30);
+  });
+  return ok(c, list);
+});
+
+projectRoutes.get("/sandbox/status", async (c) => ok(c, await sandboxStatus()));
+
+projectRoutes.post("/projects/:id/sandbox", rateLimit("sandbox", 10, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({
+    action: z.enum(["install", "typecheck", "lint", "test", "build", "preview", "custom"]),
+    cmd: z.string().regex(/^[a-zA-Z0-9._/-]{1,40}$/).optional(), args: z.array(z.string().max(200)).max(20).optional(),
+  }));
+  if (input.action === "custom" && !input.cmd) throw bad("Provide a command.");
+  const status = await sandboxStatus();
+  if (!status.configured) throw bad("The remote sandbox is not configured on this KIKOA installation yet.");
+  const project = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const ent = await entitlements(tx, u.id);
+    if (!hasFeature(ent, "sandbox") || ent.plan.maxSandboxMinutes <= 0) throw payment("Remote sandbox execution is included from the Pro package.");
+    return project;
+  });
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "sandbox", input, coins: 0, reason: "Sandbox", origin: origin(c) });
+  return ok(c, { jobId: job.id }, 202);
+});
+
+projectRoutes.post("/projects/:id/github", rateLimit("github", 6, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ repo: z.string().regex(/^([A-Za-z0-9-]+\/)?[A-Za-z0-9._-]{1,100}$/), private: z.boolean().default(true) }));
+  const { project, files } = await asUser(u.id, async (tx) => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const ent = await entitlements(tx, u.id);
+    if (!hasFeature(ent, "github_sync")) throw payment("GitHub synchronisation is included from the Pro package.");
+    return { project, files: await filesMap(tx, project.id) };
+  });
+  if (!Object.keys(files).length) throw bad("The project has no files yet.");
+  const r = await syncToGitHub(u.id, { repo: input.repo, files, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
+  await asSystem((tx) => tx.update(projects).set({ settings: { ...(project.settings as any), github: { repo: r.repo, lastSha: r.sha, syncedAt: new Date().toISOString() } } }).where(eq(projects.id, project.id)));
+  await audit({ actorId: u.id, action: "github.sync", targetType: "project", targetId: project.id, metadata: { repo: r.repo } });
+  return ok(c, r);
+});
+
+export { triggerWorker };
