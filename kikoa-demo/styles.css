@@ -10,15 +10,12 @@ button,summary{cursor:pointer}
 .sr-only,.skip:not(:focus){position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .skip:focus{position:absolute;z-index:20;top:12px;left:12px;color:#041039;background:#fff;padding:10px 14px;border-radius:8px}
 .hero{background:#041039;position:relative;overflow:hidden}
-.hero-copy{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.hero-copy a{display:none}
 .poster{position:relative;aspect-ratio:941 / 1672;margin:0 auto;width:100%}
 .poster-art{display:block;width:100%;height:100%}
 .art-button{display:block;position:absolute;transition:background .18s,box-shadow .18s;text-decoration:none}
 .art-start{left:7.75%;top:64.95%;width:75.3%;height:10.45%;border-radius:999px}
 .art-menu{right:4.45%;top:2.43%;width:11.7%;height:6.25%;min-height:42px;min-width:42px;border-radius:18%;list-style:none}
 .art-menu::-webkit-details-marker{display:none}
-.art-button:hover{background:#ffffff12;box-shadow:0 0 30px #55cfff40}
 .hero-menu[open] .art-menu{background:#65d8ff25}
 .hero-menu nav{position:absolute;z-index:3;right:4.45%;top:9.75%;display:grid;min-width:210px;background:#0b1b45;border:1px solid #3b69a2;padding:8px;border-radius:16px;box-shadow:0 12px 30px #0009}
 .hero-menu nav a{display:block;padding:12px 14px;text-decoration:none;border-radius:9px}
@@ -100,20 +97,8 @@ dialog::backdrop{background:#030712cc;backdrop-filter:blur(4px)}
   .steps{grid-template-columns:1fr}
 }
 @media(min-width:740px){
-  .hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,.72fr);gap:clamp(20px,6vw,100px);align-items:center;padding:clamp(24px,5vw,70px) max(calc((100vw - 1140px)/2),5vw);background:radial-gradient(ellipse at 72% 38%,#073a9e80,transparent 48%),linear-gradient(145deg,#07123c,#040c25 76%);border-bottom:1px solid var(--line)}
-  .hero-copy{position:static;width:auto;height:auto;overflow:visible;clip-path:none;white-space:normal}
-  .hero-copy a{display:inline-flex}
-  .wordmark{display:flex;align-items:center;gap:12px;font-size:29px;font-weight:850;letter-spacing:-.05em;margin-bottom:clamp(20px,5vw,64px)}
-  .wordmark-icon{display:block;background:linear-gradient(#26caff,#0b56e9);width:29px;height:31px;clip-path:polygon(0 0,30% 0,30% 37%,68% 0,100% 0,51% 51%,100% 100%,67% 100%,30% 65%,30% 100%,0 100%)}
-  .wordmark small{font-size:10px;font-weight:700;letter-spacing:.15em;color:#84d9ff;margin:5px 0 0 2px}
-  .hero-copy h1{line-height:.98;letter-spacing:-.076em;font-size:clamp(46px,6.5vw,100px);margin:10px 0 20px}
-  .hero-copy h1 em{font-style:normal;color:#45bbff}
-  .hero-copy h1 strong{color:var(--gold)}
-  .hero-tagline{font-size:clamp(18px,2vw,27px);margin:0 0 13px;font-weight:680;border-left:4px solid var(--gold);padding-left:13px;line-height:1.35}
-  .hero-detail{color:var(--muted);max-width:38ch}
-  .hero-secondary{text-decoration:none;color:#a1e5ff;border-bottom:1px solid #639de6;padding:5px 0;gap:8px;font-weight:700}
-  .poster{max-width:480px;border-radius:24px;box-shadow:0 24px 85px #0207199c,0 0 0 1px #5296ff40}
-  .poster-art{border-radius:inherit}
+  .hero{display:grid;place-items:center}
+  .poster{width:min(100%,56.2799svh,941px)}
 }
 @media(min-width:740px) and (max-width:950px){.template-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:355px){.send{padding:10px}.dialog-bar{padding:8px;gap:4px}.preview-controls button,.preview-controls a{padding:7px 5px}.chat-top div span{display:none}}
