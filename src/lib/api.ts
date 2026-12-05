@@ -25,8 +25,8 @@ const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.rand
 
 export const api = {
   get: <T = any>(p: string) => raw(p) as Promise<T>,
-  post: <T = any>(p: string, body?: unknown, opts: { idempotent?: boolean } = {}) =>
-    raw(p, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body), headers: opts.idempotent ? { "idempotency-key": newKey() } : {} }) as Promise<T>,
+  post: <T = any>(p: string, body?: unknown, opts: { idempotent?: boolean | string } = {}) =>
+    raw(p, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body), headers: opts.idempotent ? { "idempotency-key": typeof opts.idempotent === "string" ? opts.idempotent : newKey() } : {} }) as Promise<T>,
   put: <T = any>(p: string, body: unknown) => raw(p, { method: "PUT", body: JSON.stringify(body) }) as Promise<T>,
   patch: <T = any>(p: string, body: unknown) => raw(p, { method: "PATCH", body: JSON.stringify(body) }) as Promise<T>,
   del: <T = any>(p: string, body?: unknown) => raw(p, { method: "DELETE", body: body === undefined ? undefined : JSON.stringify(body) }) as Promise<T>,

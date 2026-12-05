@@ -8,6 +8,7 @@ import { Login, Register, ResetPassword, RecoveryGate } from "./pages/Auth";
 import { Terms, Privacy } from "./pages/Legal";
 import StudioShell from "./components/StudioShell";
 
+const BuildEntry = lazy(() => import("./pages/BuildEntry"));
 const Overview = lazy(() => import("./pages/studio/Overview"));
 const Projects = lazy(() => import("./pages/studio/Projects"));
 const NewProject = lazy(() => import("./pages/studio/NewProject"));
@@ -35,6 +36,7 @@ export default function App() {
       <Suspense fallback={<Spinner />}>
         <Routes>
           <Route path="/" element={<Landing />} />
+          <Route path="/build" element={<BuildEntry />} />
           <Route path="/pricing" element={<Pricing />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />

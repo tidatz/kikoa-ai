@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
@@ -142,6 +143,9 @@ const NewProject = z.object({
   idea: z.string().trim().min(20, "Describe the idea in at least 20 characters.").max(8000),
   projectType: z.string().max(60).optional(),
   orgId: z.string().uuid().optional(),
+  entryId: z.string().uuid().optional(),
+  entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline"]).optional(),
+  entryMaxCoins: z.number().int().nonnegative().max(100000).optional(),
   references: z.array(z.object({ key: z.string().max(200).optional(), url: z.string().url().max(500).optional() })).max(6).default([]),
 });
 
@@ -149,29 +153,61 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
   const u = userOf(c);
   const input = await body(c, NewProject);
   const pricing = await getSetting("ai.pricing");
+  // Stable, tenant-scoped ID: retries cannot create a second project or use a different account's draft.
+  const entryHash = input.entryId ? createHash("sha256").update(JSON.stringify([u.id, input.entryId])).digest("hex") : null;
+  const entryProjectId = entryHash?.replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5");
+  const key = entryProjectId ? `entry-${entryProjectId}` : idem(c);
   const { project, spec } = await asUser(u.id, async (tx) => {
+    if (entryProjectId) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${u.id}, 0))`);
+      const [existing] = await tx.select().from(projects).where(and(eq(projects.id, entryProjectId), eq(projects.ownerId, u.id)));
+      if (existing) {
+        const [saved] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, existing.id), eq(projectSpecs.version, 1)));
+        if (!saved) throw conflict("The initial project specification is unavailable.");
+        return { project: existing, spec: saved };
+      }
+    }
     const ent = await entitlements(tx, u.id);
     const r: any = await tx.execute(sql`select count(*)::int as n from projects where owner_id = ${u.id}`);
     const count = Number((r.rows ?? r)[0].n);
     if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
     if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
+    if (entryProjectId && input.entryMaxCoins !== undefined && input.entryMaxCoins < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Reload this page to see the current price.");
     const [project] = await tx.insert(projects).values({
+      ...(entryProjectId ? { id: entryProjectId } : {}),
       ownerId: u.id, orgId: input.orgId ?? null, name: input.name, slug: `${slugify(input.name)}-${randomToken(3)}`,
       description: input.idea.slice(0, 280), status: "draft",
     }).returning();
     const [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
     await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.idea });
-    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null } }).returning();
+    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null, entryTemplate: input.entryTemplate ?? null, entryMaxCoins: input.entryMaxCoins ?? null } }).returning();
     return { project, spec };
   });
+  if (entryProjectId) {
+    const [existingJob] = await asUser(u.id, (tx) => tx.select().from(jobRuns).where(and(eq(jobRuns.projectId, entryProjectId), eq(jobRuns.idempotencyKey, key!))));
+    if (existingJob) return ok(c, { project, jobId: existingJob.id }, 200);
+  }
   try {
+    if (input.references.length) {
     const refs = await resolveReferences(u.id, input.references);
-    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { idea: input.idea, projectType: input.projectType ?? null, references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
+    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { ...(spec.brief as object), references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
+    }
   } catch (e) {
     await asSystem((tx) => tx.update(projects).set({ statusDetail: `Reference skipped: ${(e as Error).message}` }).where(eq(projects.id, project.id)));
   }
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
-    .catch(async (e) => { await asSystem((tx) => tx.update(projects).set({ status: "blocked", statusDetail: (e as Error).message }).where(eq(projects.id, project.id))); throw e; });
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id, ...(entryProjectId ? { entryOrigin: origin(c), planPrice: pricing.plan } : {}) }, idempotencyKey: key, coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
+    .catch(async (e) => {
+      if (entryProjectId) {
+        const [prior] = await asUser(u.id, (tx) => tx.select().from(jobRuns).where(and(eq(jobRuns.projectId, entryProjectId), eq(jobRuns.idempotencyKey, key!))));
+        if (prior && prior.status !== "cancelled") return { job: prior };
+      }
+      await asSystem((tx) => tx.update(projects).set({ status: "blocked", statusDetail: (e as Error).message }).where(eq(projects.id, project.id)));
+      if (entryProjectId) {
+        const [prior] = await asUser(u.id, (tx) => tx.select().from(jobRuns).where(and(eq(jobRuns.projectId, entryProjectId), eq(jobRuns.idempotencyKey, key!))));
+        if (prior) return { job: prior };
+      }
+      throw e;
+    });
   return ok(c, { project, jobId: job.id }, 201);
 });
 

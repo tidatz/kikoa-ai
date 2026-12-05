@@ -1,8 +1,8 @@
-import { and, eq, ne, desc, asc } from "drizzle-orm";
+import { and, eq, ne, desc, asc, sql } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
-import { approvals, buildRuns, databaseMigrations, databases, deployments, projects, projectVersions, testRuns } from "../db/schema.ts";
-import { asSystem } from "./db.ts";
-import { claimJob, finishJob, setStage, addEvent, type JobRow } from "./jobs.ts";
+import { approvals, buildRuns, databaseMigrations, databases, deployments, messages, conversations, projects, projectSpecs, projectVersions, testRuns } from "../db/schema.ts";
+import { asSystem, asUser } from "./db.ts";
+import { claimJob, finishJob, setStage, addEvent, enqueueJob, type JobRow } from "./jobs.ts";
 import { runBuild, runModify, runPlan } from "./engine/orchestrator.ts";
 import { runStaticChecks, summarize } from "./engine/qa.ts";
 import { applyOps, filesMap } from "./engine/files.ts";
@@ -12,6 +12,7 @@ import { deployToNetlify, deployToVercel, verifyUrl, type Artifact } from "./inf
 import { supabase, isDestructive } from "./infra/supabase.ts";
 import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
 import { getSetting } from "./settings.ts";
+import { entitlements } from "./billing/entitlements.ts";
 import { audit } from "./audit.ts";
 
 export async function runJob(jobId: string) {
@@ -22,7 +23,12 @@ export async function runJob(jobId: string) {
     if (!handler) throw new Error(`Unknown job kind ${job.kind}`);
     const out = await handler(job);
     if (out && out.ok === false) await finishJob(job, { ok: false, output: out, error: out.error ?? "Checks failed" });
-    else await finishJob(job, { ok: true, output: out });
+    else {
+      await finishJob(job, { ok: true, output: out });
+      if (job.kind === "plan" && out?.specId) {
+        await advanceEntryBuild(job, out.specId).catch(e => console.error("entry build handoff", job.id, (e as Error).message));
+      }
+    }
   } catch (e) {
     const msg = (e as Error).message || "Unexpected error";
     console.error("job failed", job.id, job.kind, msg);
@@ -30,6 +36,37 @@ export async function runJob(jobId: string) {
       await asSystem((tx) => tx.update(projects).set({ status: "failed", statusDetail: msg.slice(0, 300) }).where(eq(projects.id, job.projectId!)));
     }
     await finishJob(job, { ok: false, error: msg });
+  }
+}
+
+// Only onboarding submissions with a displayed spending ceiling can start both stages.
+async function advanceEntryBuild(job: JobRow, specId: string) {
+  const { entryOrigin, planPrice } = job.input as { entryOrigin?: string; planPrice?: number };
+  if (!entryOrigin || planPrice === undefined || !job.projectId) return;
+  const projectId = job.projectId;
+  const [spec] = await asUser(job.userId, (tx) => tx.select().from(projectSpecs).where(and(eq(projectSpecs.id, specId), eq(projectSpecs.projectId, projectId))));
+  const max = (spec?.brief as { entryMaxCoins?: number } | undefined)?.entryMaxCoins;
+  if (typeof max !== "number") return;
+  const pricing = await getSetting("ai.pricing");
+  try {
+    if (planPrice + pricing.build > max) throw new Error("AI Coin prices changed.");
+    await asUser(job.userId, async (tx) => {
+      const ent = await entitlements(tx, job.userId);
+      const r = await tx.execute(sql`select count(*)::int n from job_runs where user_id = ${job.userId} and status in ('queued','running')`);
+      if (Number((r.rows ?? r)[0].n) >= ent.plan.maxConcurrentRuns) throw new Error("Your package is at its concurrent build limit.");
+      const [approved] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date() })
+        .where(and(eq(projectSpecs.id, specId), eq(projectSpecs.projectId, projectId), eq(projectSpecs.status, "draft"))).returning();
+      if (!approved) throw new Error("This plan is no longer the active draft.");
+    });
+    await enqueueJob({ userId: job.userId, projectId, kind: "build", input: { specId }, coins: pricing.build,
+      idempotencyKey: `entry-build-${job.id}`, reason: "First project build", origin: entryOrigin });
+  } catch (e) {
+    const message = (e as Error).message;
+    await addEvent(job.id, "warning", `Automatic build not started: ${message}`);
+    await asSystem(async (tx) => {
+      const [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, projectId)).limit(1);
+      if (conv) await tx.insert(messages).values({ conversationId: conv.id, projectId, role: "assistant", content: "Your plan is ready. Automatic building could not start. Review the plan in this chat and start the build when you're ready." });
+    });
   }
 }
 
