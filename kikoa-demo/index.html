@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="sw">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#041039">
+  <meta name="description" content="KIKOA Studio: andika wazo lako na ujaribu template halisi za tovuti kwenye simu au kompyuta.">
+  <title>KIKOA AI | Website Studio</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body class="landing-view">
+  <a class="skip" href="#studio">Ruka hadi Studio</a>
+  <main>
+    <section class="hero" id="mwanzo" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <div class="wordmark"><span class="wordmark-icon" aria-hidden="true"></span>Kikoa <small>STUDIO</small></div>
+        <p class="eyebrow desktop-copy"><span aria-hidden="true"></span> Mahali pa kuanzia wazo lako</p>
+        <h1 id="hero-title" lang="en">Build <em>Website</em><br class="desktop-copy"> With <strong>AI</strong></h1>
+        <p class="hero-tagline" lang="en">Your Ideas. Our AI.<br>Stunning Websites.</p>
+        <p class="hero-detail desktop-copy">Anza na wazo lako au ufungue mfano unaofanya kazi. Hakuna akaunti inayohitajika kujaribu toleo hili.</p>
+        <a class="desktop-copy hero-secondary" href="#templates">Angalia template <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="poster">
+        <img class="poster-art" src="assets/kikoa-hero.webp" srcset="assets/kikoa-hero-small.webp 635w, assets/kikoa-hero.webp 941w" sizes="(max-width: 739px) 100vw, 480px" width="941" height="1672" alt="" fetchpriority="high">
+        <a class="art-button art-start" href="#studio"><span class="sr-only" lang="en">Start Building</span></a>
+        <details class="hero-menu">
+          <summary class="art-button art-menu"><span class="sr-only">Fungua menyu</span></summary>
+          <nav aria-label="Menyu kuu"><a href="#studio">Studio</a><a href="#templates">Templates</a><a href="#workflow">Jinsi inavyofanya kazi</a></nav>
+        </details>
+      </div>
+    </section>
+
+    <section class="studio shell" id="studio" aria-labelledby="studio-title">
+      <div class="studio-nav"><a id="back-home" href="#mwanzo"><span aria-hidden="true">←</span> Kikoa</a><a href="#templates">Templates</a></div>
+      <header class="section-head">
+        <div>
+          <p class="eyebrow"><span aria-hidden="true"></span> KIKOA STUDIO</p>
+          <h2 id="studio-title" tabindex="-1">Unataka kujenga nini?</h2>
+          <p>Eleza wazo lako kwa Kiswahili au Kiingereza, au jaribu template iliyo tayari.</p>
+        </div>
+        <span class="demo-badge">Demo · Frontend</span>
+      </header>
+
+      <div class="chat-box">
+        <div class="chat-top">
+          <span class="chat-avatar" aria-hidden="true">K</span>
+          <div><strong>KIKOA Studio</strong><span>Chat ya majaribio</span></div>
+          <button id="clear-chat" type="button" class="text-button">Anza upya</button>
+        </div>
+        <div id="chat-log" class="chat-log" role="log" aria-label="Mazungumzo" aria-live="polite">
+          <p class="message assistant">Karibu! Eleza tovuti unayotaka, kisha nitakuonyesha template inayofanana na wazo lako. Demo hii haitumii AI kutengeneza tovuti mpya.</p>
+        </div>
+        <div class="prompt-chips" aria-label="Mifano ya prompt">
+          <button type="button" data-fill="Nataka tovuti ya mgahawa Arusha yenye menyu na sehemu ya kuweka nafasi.">🍽 Mgahawa</button>
+          <button type="button" data-fill="Nataka duka la mtandaoni la kuuza bidhaa, lenye katalogi na kikapu.">🛍 Duka</button>
+          <button type="button" data-fill="Nataka tovuti ya kupanga miadi yenye orodha ya huduma na muda wa kuchagua.">◷ Miadi</button>
+        </div>
+        <form id="chat-form">
+          <label class="sr-only" for="prompt">Eleza tovuti unayotaka</label>
+          <textarea id="prompt" name="prompt" rows="2" maxlength="1800" placeholder="Mfano: Nataka tovuti ya mgahawa Arusha yenye menyu…" required></textarea>
+          <button class="send" type="submit">Tuma <span aria-hidden="true">↑</span></button>
+        </form>
+        <p class="chat-note">Rasimu huhifadhiwa kwenye kivinjari hiki. Hakuna ombi linalotumwa kwa AI au seva.</p>
+      </div>
+
+      <section class="templates" id="templates" aria-labelledby="templates-title">
+        <header class="section-head">
+          <div><p class="eyebrow"><span aria-hidden="true"></span> ANZA NA MFANO</p><h2 id="templates-title">Templates za kujaribu</h2><p>Hizi ni tovuti halisi za mfano, si picha. Fungua preview, tumia vitufe na badili ukubwa wa skrini.</p></div>
+          <span class="template-count">03 / TEMPLATES</span>
+        </header>
+        <div class="template-grid">
+          <article class="template-card" data-template="mgahawa">
+            <div class="card-art food" aria-hidden="true"><div class="card-shot"><small>ARUSHA · TANZANIA</small><strong>Mlo wa<br>nyumbani.</strong><i></i></div><span>🍽</span></div>
+            <div class="card-body"><p class="category">CHAKULA</p><h3>Mgahawa</h3><p>Menyu inayochujwa kwa aina.</p><a class="preview-link" href="templates/mgahawa.html" data-preview="Mgahawa">Jaribu preview <span aria-hidden="true">↗</span></a></div>
+          </article>
+          <article class="template-card" data-template="duka">
+            <div class="card-art retail" aria-hidden="true"><div class="card-shot"><small>VITU VYA KUJIVUNIA</small><strong>Duka<br>la leo.</strong><i></i></div><span>🛍</span></div>
+            <div class="card-body"><p class="category">BIASHARA</p><h3>Duka la mtandaoni</h3><p>Katalogi ya bidhaa na mfano wa kikapu.</p><a class="preview-link" href="templates/duka.html" data-preview="Duka la mtandaoni">Jaribu preview <span aria-hidden="true">↗</span></a></div>
+          </article>
+          <article class="template-card" data-template="miadi">
+            <div class="card-art service" aria-hidden="true"><div class="card-shot"><small>CHAGUA MUDA WAKO</small><strong>Miadi<br>rahisi.</strong><i></i></div><span>◷</span></div>
+            <div class="card-body"><p class="category">HUDUMA</p><h3>Miadi</h3><p>Huduma, tarehe na muda wa kuchagua.</p><a class="preview-link" href="templates/miadi.html" data-preview="Miadi">Jaribu preview <span aria-hidden="true">↗</span></a></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="workflow" id="workflow" aria-labelledby="workflow-title">
+        <header class="section-head"><div><p class="eyebrow"><span aria-hidden="true"></span> MTIRIRIKO WA KIKOA</p><h2 id="workflow-title">Kutoka wazo hadi tovuti</h2></div></header>
+        <ol class="steps">
+          <li><strong>Eleza.</strong> Andika tovuti unayotaka na kazi ambayo mteja wako anapaswa kufanya.</li>
+          <li><strong>Jaribu.</strong> Fungua template inayokaribiana na wazo lako na ujaribu vitufe kwenye simu au kompyuta.</li>
+          <li><strong>Boresha.</strong> Eleza mabadiliko ya maandishi, mpangilio na vipengele unavyohitaji.</li>
+          <li><strong>Unganisha.</strong> Baadaye, backend itawezesha fomu kuhifadhi taarifa, akaunti na malipo.</li>
+          <li><strong>Chapisha.</strong> Baada ya kupima toleo linalofanya kazi, liweke hewani na uunganishe domain.</li>
+        </ol>
+        <p class="workflow-note">Prompt moja inatosha kuanza, si kumaliza kila kitu.</p>
+      </section>
+      <footer class="footer"><span>KIKOA STUDIO</span><a href="#studio">Rudi kwenye chat ↑</a></footer>
+    </section>
+  </main>
+
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <div class="dialog-bar">
+      <div><p class="category">LIVE TEMPLATE</p><h2 id="preview-title">Preview</h2></div>
+      <div class="preview-controls">
+        <button type="button" id="desktop-view" aria-pressed="true">Kompyuta</button>
+        <button type="button" id="mobile-view" aria-pressed="false">Simu</button>
+        <a id="open-preview" href="#" target="_blank" rel="noopener noreferrer">Fungua ↗</a>
+        <button type="button" id="close-preview" aria-label="Funga preview">×</button>
+      </div>
+    </div>
+    <div class="frame-stage"><iframe id="preview-frame" title="Preview ya template" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer"></iframe></div>
+  </dialog>
+</body>
+</html>
