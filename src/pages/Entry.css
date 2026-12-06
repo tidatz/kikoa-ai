@@ -60,6 +60,8 @@
 .k-zuri{background:#e6f3ee}.k-soko{background:#fff2dd}.k-stock{background:#e0f3ef}
 .k-entry-account{display:flex;gap:14px;align-items:center}
 .k-entry-head .k-entry-coins{font-size:13px;color:#d5e1ff}
+.k-entry-head a.k-entry-pricing,.k-entry-head a.k-entry-signin{display:inline-flex;align-items:center;min-height:40px;color:#e2edff;font-size:clamp(14px,3.9vw,17px);white-space:nowrap}
+.k-entry-head a.k-entry-pricing:hover,.k-entry-head a.k-entry-signin:hover{color:#87efff}
 .k-entry-menu{position:relative;z-index:3}
 .k-entry-menu summary{cursor:pointer;display:grid;place-items:center;list-style:none;width:42px;height:42px;border:1px solid #344981;border-radius:11px}
 .k-entry-menu summary::-webkit-details-marker{display:none}

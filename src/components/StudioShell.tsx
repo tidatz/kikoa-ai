@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { Outlet, Link, useLocation, useNavigate } from "react-router";
-import { ArrowUpRight, ChevronRight, Coins, CreditCard, Database, FolderKanban, Globe2, LogOut, Menu, Plug, Plus, Rocket, Settings, Shield, X, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Coins, CreditCard, Database, FolderKanban, Globe2, LogOut, Menu, Plug, Plus, Rocket, Settings, Shield, Tags, X, type LucideIcon } from "lucide-react";
 import { Logo, Notice } from "./ui";
 import { useAuth, isAdmin, type Me } from "../lib/auth";
 import "./studio.css";
@@ -17,6 +17,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     { to: "/app/settings?tab=integrations", label: "Connectors", icon: Plug },
   ] },
   { label: "ACCOUNT", items: [
+    { to: "/pricing", label: "Pricing", icon: Tags },
     { to: "/app/billing", label: "Billing & usage", icon: CreditCard },
     { to: "/app/settings", label: "Settings", icon: Settings },
   ] },

@@ -183,7 +183,7 @@ export function StudioComposer({ template }: { template?: Template }) {
       </div>
       {pricingError && <div className="mt-2"><button className="studio-text-link" type="button" onClick={() => reloadPricing()}>Retry price lookup</button></div>}
       {!me && <div className="mt-2"><button className="studio-text-link" type="button" onClick={() => { void refresh().catch(() => {}); }}>Refresh account balance</button></div>}
-      {me && cost != null && me.balance < cost && <p className="mt-2 text-[13px] text-warn">Not enough Coins. <Link className="studio-text-link" to="/app/billing">View billing</Link></p>}
+      {me && cost != null && me.balance < cost && <p className="mt-2 text-[13px] text-warn">Not enough Coins. <Link className="studio-text-link" to="/pricing">View Pricing</Link></p>}
     </form>
   );
 }

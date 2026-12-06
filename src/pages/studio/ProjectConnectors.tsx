@@ -104,7 +104,7 @@ function ResourcePicker({ projectId, provider, canAdmin, onUpdated, onPublish, o
       <Select value={environment} disabled={!!inFlight} onChange={(e) => setEnvironment(e.target.value)}>
         <option value="development">Development</option><option value="production">Production</option>
       </Select></label>}
-    {!hasFeature && <p className="text-[12px] text-muted">{github ? "GitHub source sync requires Pro." : "This action requires Starter or above."} <Link to="/app/billing" className="text-cyan">View plans</Link></p>}
+    {!hasFeature && <p className="text-[12px] text-muted">{github ? "GitHub source sync requires Pro." : "This action requires Starter or above."} <Link to="/pricing" className="text-cyan">View Pricing</Link></p>}
     <div className="flex gap-2 flex-wrap">
       {database
         ? <Button size="sm" disabled={!selected || !canAdmin || !hasFeature || !!inFlight} loading={inFlight === "connect"} onClick={() => {

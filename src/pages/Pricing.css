@@ -90,3 +90,16 @@
   .k-pricing-card-title { font-size: 17px; }
   .k-pricing-card-price { font-size: 12px; }
 }
+
+
+.k-pricing-pay {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 54px; margin-top: 16px; padding: 9px clamp(11px, 3vw, 17px);
+  border-radius: 10px; background: var(--kp-cyan); color: #061529;
+  font-size: clamp(15px, 3.75vw, 21px); font-weight: 760; line-height: 1.22;
+}
+.k-pricing-pay:hover { background: #99f7f5; }
+.k-pricing-pay small { display: block; margin-top: 3px; font-size: clamp(11px, 2.8vw, 14px); font-weight: 620; }
+.k-pricing-pay svg { flex: none; }
+.k-pricing-status { margin-top: 12px; color: #b5c9e7; font-size: 14px; }
+.k-pricing-account-link { justify-self: center; color: #234b95; text-decoration: underline; text-underline-offset: 3px; font-size: 14px; }

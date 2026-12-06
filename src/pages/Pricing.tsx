@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, Menu } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Menu } from "lucide-react";
 import { Link } from "react-router";
 import { FAIR_USE } from "../components/PlanCards";
 import { useAuth } from "../lib/auth";
@@ -94,12 +94,15 @@ function isCatalog(value: unknown): value is Catalog {
 
 export default function Pricing() {
   const { signedIn } = useAuth();
-  const [selected, setSelected] = useState<string | null>("pro");
+  const [selection, setSelection] = useState<string | null | undefined>(undefined);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [catalogState, setCatalogState] = useState<CatalogState>("loading");
   const [attempt, setAttempt] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const plans = catalog?.plans ?? REFERENCE_PLANS;
+  const starter = plans.find((p) => p.id === "starter" && p.priceTzs > 0);
+  const purchaseOpen = (plan: Plan) => catalogState === "live" && catalog?.paymentsAvailable === true && plan.configured;
+  const selected = selection === undefined ? (starter && purchaseOpen(starter) ? starter.id : "pro") : selection;
 
   useEffect(() => {
     let mounted = true;
@@ -150,19 +153,21 @@ export default function Pricing() {
       <main className="k-pricing-main">
         <div className="k-pricing-intro">
           <h1>Pricing</h1>
-          <p>Monthly plans in Tanzanian shillings.</p>
+          <p>Monthly plans in Tanzanian shillings. Pay by mobile money with Snippe.</p>
         </div>
 
         <div className="k-pricing-plans" aria-label="KIKOA plans">
           {plans.map((plan) => {
             const open = selected === plan.id;
+            const paid = plan.priceTzs > 0;
+            const buyable = paid && purchaseOpen(plan);
             const labelId = `k-pricing-plan-${plan.id}`;
             const bodyId = `${labelId}-details`;
             return (
               <article key={plan.id} className="k-pricing-card" data-open={open}>
                 <h2>
                   <button className="k-pricing-trigger" type="button" id={labelId} aria-expanded={open} aria-controls={bodyId} aria-label={`${plan.name} ${tsh(plan.priceTzs)}${plan.priceTzs > 0 ? " per month" : ""}`}
-                    onClick={() => setSelected(open ? null : plan.id)}>
+                    onClick={() => setSelection(open ? null : plan.id)}>
                     <span className="k-pricing-card-title">{plan.name}</span>
                     <span className="k-pricing-card-price">{tsh(plan.priceTzs)}{plan.priceTzs > 0 && <span> / mo</span>}</span>
                     <ChevronDown className="k-pricing-chevron" size={21} strokeWidth={2.3} aria-hidden="true" />
@@ -171,6 +176,9 @@ export default function Pricing() {
                 </h2>
                 <div id={bodyId} role="region" aria-labelledby={labelId} hidden={!open} className="k-pricing-card-body">
                   <ul>{asList(highlights(plan)).map((label) => <li key={label}><Check size={19} strokeWidth={2.4} aria-hidden="true" /><span>{label}</span></li>)}</ul>
+                  {buyable ? <Link className="k-pricing-pay" to={`/app/billing?plan=${encodeURIComponent(plan.id)}`}>
+                    <span>Choose {plan.name}<small>{tsh(plan.priceTzs)} for one month · Checkout with Snippe</small></span><ArrowRight size={20} aria-hidden="true" />
+                  </Link> : paid && catalogState === "live" && <p className="k-pricing-status">{catalog?.paymentsAvailable ? "This plan isn't open for checkout yet." : "Snippe checkout is currently unavailable."}</p>}
                 </div>
               </article>
             );
@@ -180,7 +188,7 @@ export default function Pricing() {
 
         <div className="k-pricing-actions">
           <Link className="k-pricing-cta" to={signedIn ? "/app" : "/register"}>{signedIn ? "Open Studio" : "Start on Free"}</Link>
-          <p>Mobile money via Snippe</p>
+          {signedIn && <Link className="k-pricing-account-link" to="/app/billing">View billing and payment history</Link>}
         </div>
 
         <div className="k-pricing-note" aria-live="polite">
@@ -191,7 +199,7 @@ export default function Pricing() {
             </p>
           )}
           {paidNotReady && <p>You can start on Free. Paid plans aren’t open for purchase yet.</p>}
-          {allowedPartial && <p>Some paid plans are not yet available in Studio.</p>}
+          {allowedPartial && <p>Some plans are not yet open for checkout.</p>}
         </div>
 
         <details className="k-pricing-fineprint">

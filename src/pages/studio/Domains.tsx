@@ -23,7 +23,7 @@ export default function Domains() {
     <div className="fade-in">
       <SectionTitle title="Domains" desc="Connect a domain you already own to a project published on KIKOA Hosting. We check DNS ownership and confirm HTTPS serves that exact project." />
       <Notice>KIKOA does not sell or register domains. Buy your domain from a registrar (use a tzNIC-accredited registrar for .tz), then follow the DNS instructions here. Keep using your included KIKOA link while DNS and HTTPS are pending.</Notice>
-      {me && !eligible && <div className="mt-3"><Notice tone="info">Custom domains require an eligible paid package. <Link className="text-cyan underline" to="/app/billing">View packages</Link></Notice></div>}
+      {me && !eligible && <div className="mt-3"><Notice tone="info">Custom domains require an eligible paid package. <Link className="text-cyan underline" to="/pricing">View Pricing</Link></Notice></div>}
       <Card className="p-5 mt-4">
         <form className="grid sm:grid-cols-[1fr_1fr_auto] gap-3 items-end" onSubmit={async (e) => { e.preventDefault(); if (!eligible) return; if (await act("add", () => api.post("/domains", { hostname: host, projectId: pid }))) { setHost(""); toast("ok", "Domain added. Add the DNS records shown below."); } }}>
           <label><Label hint="apex or subdomain">Domain</Label><Input required placeholder="www.example.co.tz" value={host} onChange={(e) => setHost(e.target.value)} /></label>
