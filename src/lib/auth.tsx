@@ -10,7 +10,7 @@ export interface Me {
 
 interface AuthState {
   ready: boolean; signedIn: boolean; me: Me | null; refresh: () => Promise<void>; logout: () => Promise<void>;
-  recovery: boolean; clearRecovery: () => void; callbackMessage: string | null;
+  recovery: boolean; clearRecovery: () => void; callbackMessage: string | null; callbackType: string | null;
 }
 
 const Ctx = createContext<AuthState>(null as any);
@@ -21,6 +21,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [recovery, setRecovery] = useState(false);
   const [callbackMessage, setCallbackMessage] = useState<string | null>(null);
+  const [callbackType, setCallbackType] = useState<string | null>(null);
   const callback = useRef<ReturnType<typeof handleAuthCallback> | null>(null);
 
   const refresh = useCallback(async () => {
@@ -35,6 +36,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       try {
         const r = await (callback.current ??= handleAuthCallback());
+        if (r) setCallbackType(r.type);
         if (r?.type === "recovery") setRecovery(true);
         if (r?.type === "confirmation") setCallbackMessage("Email confirmed. Welcome to KIKOA AI.");
         if (r?.type === "email_change") setCallbackMessage("Email address updated.");
@@ -47,7 +49,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => { await idLogout().catch(() => {}); setMe(null); setSignedIn(false); }, []);
 
-  return <Ctx.Provider value={{ ready, signedIn, me, refresh, logout, recovery, clearRecovery: () => setRecovery(false), callbackMessage }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ ready, signedIn, me, refresh, logout, recovery, clearRecovery: () => setRecovery(false), callbackMessage, callbackType }}>{children}</Ctx.Provider>;
 }
 
 export const useAuth = () => useContext(Ctx);

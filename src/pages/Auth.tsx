@@ -1,34 +1,77 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams, Navigate } from "react-router";
-import { login, signup, requestPasswordRecovery, updateUser, AuthError, MissingIdentityError } from "@netlify/identity";
-import { Button, Input, Label, Logo, Notice, Card, Modal } from "../components/ui";
+import { Eye, EyeOff } from "lucide-react";
+import { login, signup, requestPasswordRecovery, updateUser, oauthLogin, AuthError, MissingIdentityError } from "@netlify/identity";
+import { Button, Input, Label, Notice, Modal } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { authNext, continueUrl, readEntry } from "../lib/entry-draft";
+import "./AuthEntry.css";
+
+const OAUTH_NEXT = "kikoa.oauth.next";
+const consent = <>I agree to the <Link to="/terms">Terms</Link> and <Link to="/privacy">Privacy Policy</Link>.</>;
 
 function authMessage(e: unknown) {
   if (e instanceof MissingIdentityError) return "Sign-in is not available on this deployment yet.";
   if (e instanceof AuthError) {
     if (e.status === 401) return "Invalid email or password.";
-    if (e.status === 403) return "Sign-ups are currently closed.";
+    if (e.status === 403) return "This sign-in method is not available.";
     if (e.status === 422) return "Check your email and use a password of at least 8 characters.";
     if (e.status === 429) return "Too many attempts. Please wait a few minutes.";
     return e.message;
   }
-  return (e as Error).message ?? "Something went wrong.";
+  return e instanceof Error ? e.message : "Something went wrong.";
+}
+const errorText = (s: string | null) => s ? <p className="k-auth-notice" role="alert">{s}</p> : null;
+
+function AuthFrame({ title, sub, children }: { title: string; sub: string; children: ReactNode }) {
+  return <main className="k-auth-page"><section className="k-auth-card" aria-labelledby="k-auth-title">
+    <header className="k-auth-hero">
+      <Link className="k-auth-brand" to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
+      <h1 id="k-auth-title">{title}</h1><p>{sub}</p>
+    </header>
+    <div className="k-auth-content">{children}</div>
+  </section></main>;
+}
+function GoogleButton({ next, consentRequired = false, agree = true, onError }: { next: string; consentRequired?: boolean; agree?: boolean; onError: (s: string | null) => void }) {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/.netlify/identity/settings", { signal: controller.signal, credentials:"same-origin", headers:{accept:"application/json"} })
+      .then(r => r.ok ? r.json() : null).then(x => setEnabled(x?.external?.google === true))
+      .catch(() => { if(!controller.signal.aborted) setEnabled(false); });
+    return () => controller.abort();
+  }, []);
+  const open = () => {
+    onError(null);
+    if (consentRequired && !agree) { onError("Please accept the Terms and Privacy Policy to create an account."); return; }
+    try { localStorage.setItem(OAUTH_NEXT, JSON.stringify({ next, deadline: Date.now() + 20 * 60_000 })); }
+    catch { onError("This browser cannot save the sign-in return address. Enable browser storage or use email."); return; }
+    setBusy(true);
+    try { oauthLogin("google"); }
+    catch (e) { if (!(e instanceof Error) || !e.message.includes("Redirecting to OAuth provider")) { setBusy(false); onError(authMessage(e)); } }
+  };
+  return <>
+    <button type="button" className="k-auth-google" disabled={enabled !== true || busy} onClick={open}>
+      <svg aria-hidden width="22" height="22" viewBox="0 0 48 48"><path fill="#4285F4" d="M46 24.5c0-1.6-.14-3.1-.41-4.5H24v8.52h12.33a10.54 10.54 0 0 1-4.57 6.91v5.74h7.4C43.49 37.18 46 31.32 46 24.5z"/><path fill="#34A853" d="M24 47c6.21 0 11.42-2.06 15.23-5.6l-7.4-5.73c-2.06 1.38-4.7 2.18-7.83 2.18-6 0-11.08-4.04-12.9-9.48H3.44v5.92A23 23 0 0 0 24 47z"/><path fill="#FBBC05" d="M11.1 28.37a13.8 13.8 0 0 1 0-8.74v-5.92H3.44a23 23 0 0 0 0 20.58l7.66-5.92z"/><path fill="#EA4335" d="M24 10.15c3.38 0 6.42 1.16 8.8 3.44l6.59-6.59C35.41 3.3 30.21 1 24 1A23 23 0 0 0 3.44 13.71l7.66 5.92c1.82-5.44 6.9-9.48 12.9-9.48z"/></svg>
+      {busy ? "Opening Google…" : "Continue with Google"}
+    </button>
+    {enabled === false && <p className="k-auth-help mt-2">Google sign-in is not available. You can continue with email.</p>}
+    <div className="k-auth-or">or</div>
+  </>;
 }
 
-function AuthFrame({ title, sub, children }: { title: string; sub: ReactNode; children: ReactNode }) {
-  return (
-    <div className="min-h-full grid place-items-center px-4 py-12 relative">
-      <div className="absolute inset-0 grid-bg pointer-events-none" aria-hidden />
-      <div className="relative w-full max-w-sm">
-        <Link to="/" className="inline-block mb-8"><Logo /></Link>
-        <h1 className="text-2xl font-semibold">{title}</h1>
-        <p className="text-muted text-sm mt-1 mb-6">{sub}</p>
-        {children}
-      </div>
-    </div>
-  );
+function EmailField({ email, onChange }: { email: string; onChange: (v:string) => void }) {
+  return <label className="k-auth-label">Email address<input className="k-auth-input" type="email" autoComplete="email" placeholder="you@example.com" required value={email} onChange={e=>onChange(e.target.value)} /></label>;
+}
+
+function PasswordField({ value, onChange, create = false }: { value: string; onChange: (v:string) => void; create?: boolean }) {
+  const [show, setShow] = useState(false);
+  const id = useId();
+  return <div><label className="k-auth-label" htmlFor={id}>Password</label><div className="k-auth-password">
+    <input className="k-auth-input" id={id} type={show ? "text" : "password"} autoComplete={create ? "new-password" : "current-password"} minLength={create ? 8 : undefined} value={value} onChange={e=>onChange(e.target.value)} required />
+    <button type="button" className="k-auth-eye" aria-label={show ? "Hide password" : "Show password"} aria-controls={id} onClick={() => setShow(v=>!v)}>{show ? <EyeOff size={20} aria-hidden /> : <Eye size={20} aria-hidden />}</button>
+  </div></div>;
 }
 
 export function Login() {
@@ -42,25 +85,24 @@ export function Login() {
   if (ready && signedIn) return <Navigate to={next} replace />;
   const submit = async (e: FormEvent) => {
     e.preventDefault(); setBusy(true); setErr(null);
-    try { await login(email.trim(), password); await refresh(); nav(next); } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
+    try {
+      if (forgot) { await requestPasswordRecovery(email.trim()); setSent(true); }
+      else { await login(email.trim(), password); await refresh(); nav(next, { replace:true }); }
+    } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
-  const sendReset = async (e: FormEvent) => {
-    e.preventDefault(); setBusy(true); setErr(null);
-    try { await requestPasswordRecovery(email.trim()); setSent(true); } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
-  };
-  return (
-    <AuthFrame title={forgot ? "Reset your password" : "Sign in"} sub={forgot ? "We'll email you a secure reset link." : <>New to KIKOA? <Link to={`/register?next=${encodeURIComponent(next)}`} className="text-cyan">Create an account</Link></>}>
-      {sent ? <Notice tone="ok">If an account exists for {email}, a reset link is on its way. The link opens KIKOA where you can choose a new password.</Notice> : (
-        <form onSubmit={forgot ? sendReset : submit} className="space-y-4">
-          {err && <Notice tone="bad">{err}</Notice>}
-          <label className="block"><Label>Email</Label><Input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
-          {!forgot && <label className="block"><Label>Password</Label><Input type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>}
-          <Button type="submit" loading={busy} className="w-full">{forgot ? "Send reset link" : "Sign in"}</Button>
-        </form>
-      )}
-      <button onClick={() => { setForgot(!forgot); setSent(false); setErr(null); }} className="mt-4 text-sm text-muted hover:text-white">{forgot ? "Back to sign in" : "Forgot password?"}</button>
-    </AuthFrame>
-  );
+  const changeMode = () => { setForgot(!forgot); setSent(false); setErr(null); };
+  return <AuthFrame title={forgot ? "Reset your password" : "Welcome back"} sub={forgot ? "We'll email you a secure reset link." : "Continue building your project."}>
+    {errorText(err)}
+    {!forgot && <GoogleButton next={next} onError={setErr} />}
+    {sent ? <p className="k-auth-notice" role="status">If an account exists for {email}, a reset link is on its way.</p> :
+    <form onSubmit={submit} className="k-auth-form">
+      <EmailField email={email} onChange={setEmail} />
+      {!forgot && <><PasswordField value={password} onChange={setPassword} /><button type="button" className="k-auth-textbtn" onClick={changeMode}>Forgot password?</button></>}
+      <button type="submit" className="k-auth-main" disabled={busy}>{busy ? "Please wait…" : forgot ? "Send reset link" : "Sign in"}</button>
+    </form>}
+    {forgot ? <p className="k-auth-alt"><button type="button" className="k-auth-textbtn" onClick={changeMode}>Back to sign in</button></p>
+      : <p className="k-auth-alt">New to Kikoa? <Link to={`/register?next=${encodeURIComponent(next)}`}>Create account</Link></p>}
+  </AuthFrame>;
 }
 
 export function Register() {
@@ -69,34 +111,30 @@ export function Register() {
   const building = next === continueUrl;
   const { refresh, signedIn, ready } = useAuth();
   const nav = useNavigate();
-  const [name, setName] = useState(""); const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
+  const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [agree, setAgree] = useState(false);
   const [busy, setBusy] = useState(false); const [err, setErr] = useState<string | null>(null); const [pending, setPending] = useState(false);
   if (ready && signedIn) return <Navigate to={next} replace />;
   const submit = async (e: FormEvent) => {
-    e.preventDefault(); setErr(null);
-    if (password.length < 8) return setErr("Use at least 8 characters for your password.");
-    setBusy(true);
+    e.preventDefault(); setErr(null); setBusy(true);
     try {
-      const u = await signup(email.trim(), password, { full_name: name.trim() });
-      if (u.confirmedAt) { await login(email.trim(), password); await refresh(); nav(next, { replace: true }); } else setPending(true);
+      const u = await signup(email.trim(), password);
+      if (u.confirmedAt) { await login(email.trim(), password); await refresh(); nav(next, { replace:true }); } else setPending(true);
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
-  return (
-    <AuthFrame title={building ? "Create an account to build your project." : "Create your KIKOA account"} sub={<>Already registered? <Link to={`/login?next=${encodeURIComponent(next)}`} className="text-cyan">Sign in</Link></>}>
-      {pending ? <Notice tone="ok">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : "After confirming you’ll land in your Studio."}</Notice> : (
-        <form onSubmit={submit} className="space-y-4">
-          {err && <Notice tone="bad">{err}</Notice>}
-          <label className="block"><Label>Full name</Label><Input autoComplete="name" required value={name} onChange={(e) => setName(e.target.value)} /></label>
-          <label className="block"><Label>Email</Label><Input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
-          <label className="block"><Label hint="min. 8 characters">Password</Label><Input type="password" autoComplete="new-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-          <label className="flex gap-2 text-[13px] text-muted"><input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} className="mt-0.5 accent-blue" required />
-            <span>I agree to the <Link to="/terms" className="text-cyan">Terms</Link> and <Link to="/privacy" className="text-cyan">Privacy Policy</Link>.</span></label>
-          <Button type="submit" loading={busy} className="w-full">Create account</Button>
-        </form>
-      )}
-    </AuthFrame>
-  );
+  return <AuthFrame title="Create an account" sub={building ? "Your project draft is ready." : "Start building your project."}>
+    {errorText(err)}
+    {pending ? <p className="k-auth-notice" role="status">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : "After confirming you’ll land in your Studio."}</p> : <>
+      <GoogleButton next={next} consentRequired agree={agree} onError={setErr} />
+      <form onSubmit={submit} className="k-auth-form">
+        <EmailField email={email} onChange={setEmail} />
+        <PasswordField value={password} onChange={setPassword} create />
+        <label className="k-auth-terms"><input type="checkbox" checked={agree} onChange={e=>setAgree(e.target.checked)} required /><span>{consent}</span></label>
+        <button type="submit" className="k-auth-main" disabled={busy}>{busy ? "Please wait…" : "Create account"}</button>
+      </form>
+    </>}
+    <p className="k-auth-alt">Already have an account? <Link to={`/login?next=${encodeURIComponent(next)}`}>Sign in</Link></p>
+  </AuthFrame>;
 }
 
 function NewPasswordForm({ onDone }: { onDone: () => void }) {
@@ -106,35 +144,39 @@ function NewPasswordForm({ onDone }: { onDone: () => void }) {
     setBusy(true); setErr(null);
     try { await updateUser({ password: pw }); onDone(); } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
-  return (
-    <form onSubmit={submit} className="space-y-4">
-      {err && <Notice tone="bad">{err}</Notice>}
-      <label className="block"><Label>New password</Label><Input type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} required /></label>
-      <Button type="submit" loading={busy} className="w-full">Save new password</Button>
-    </form>
-  );
+  return <form onSubmit={submit} className="space-y-4">
+    {err && <Notice tone="bad">{err}</Notice>}
+    <label className="block"><Label>New password</Label><Input type="password" autoComplete="new-password" value={pw} onChange={e=>setPw(e.target.value)} required /></label>
+    <Button type="submit" loading={busy} className="w-full">Save new password</Button>
+  </form>;
 }
 
 export function ResetPassword() {
   const nav = useNavigate();
-  return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><Card className="p-5"><NewPasswordForm onDone={() => nav("/app")} /></Card></AuthFrame>;
+  return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><NewPasswordForm onDone={() => nav("/app")} /></AuthFrame>;
 }
-
-/** Shows the set-new-password dialog wherever the recovery link lands. */
 export function RecoveryGate({ children }: { children: ReactNode }) {
-  const { recovery, clearRecovery, ready, signedIn, callbackMessage } = useAuth();
+  const { recovery, clearRecovery, ready, signedIn, callbackType } = useAuth();
   const nav = useNavigate();
   const continued = useRef(false);
   useEffect(() => {
-    if (!continued.current && ready && signedIn && callbackMessage === "Email confirmed. Welcome to KIKOA AI." && readEntry()?.pending) {
-      continued.current = true;
-      if (window.location.pathname + window.location.search !== continueUrl) nav(continueUrl, { replace: true });
+    if (continued.current || !ready || !signedIn) return;
+    let destination: string | null = null;
+    if (callbackType === "confirmation") destination = readEntry()?.pending ? continueUrl : "/app";
+    if (callbackType === "oauth") {
+      try {
+        const intent = JSON.parse(localStorage.getItem(OAUTH_NEXT) ?? "null");
+        localStorage.removeItem(OAUTH_NEXT);
+        if (intent?.deadline > Date.now()) destination = authNext(intent.next);
+      } catch { /* untrusted or unavailable storage */ }
+      destination ??= "/app";
     }
-  }, [ready, signedIn, callbackMessage, nav]);
-  return (
-    <>
-      {children}
-      <Modal open={recovery} onClose={clearRecovery} title="Set a new password"><NewPasswordForm onDone={clearRecovery} /></Modal>
-    </>
-  );
+    if (destination) {
+      continued.current = true;
+      if (window.location.pathname + window.location.search !== destination) nav(destination, { replace:true });
+    }
+  }, [ready, signedIn, callbackType, nav]);
+  return <>{children}
+    <Modal open={recovery} onClose={clearRecovery} title="Set a new password"><NewPasswordForm onDone={clearRecovery} /></Modal>
+  </>;
 }
