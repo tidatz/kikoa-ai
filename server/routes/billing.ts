@@ -96,7 +96,7 @@ billingRoutes.post("/billing/checkout", rateLimit("checkout", 6, 60_000), async 
 const lastPoll = new Map<string, number>();
 billingRoutes.get("/billing/payments/:id", async (c) => {
   const u = userOf(c);
-  const [p] = await asUser(u.id, (tx) => tx.select().from(payments).where(eq(payments.id, c.req.param("id"))));
+  const [p] = await asUser(u.id, (tx) => tx.select().from(payments).where(and(eq(payments.id, c.req.param("id")), eq(payments.userId, u.id))));
   if (!p) throw notFound("Payment");
   // Delayed webhook fallback: confirm directly with Snippe (throttled per payment).
   if (["pending", "created"].includes(p.status) || (p.status === "completed" && !p.appliedAt)) {
