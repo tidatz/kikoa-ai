@@ -6,6 +6,7 @@ import { Button, Input, Label, Notice, Modal } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { authNext, continueUrl, readEntry } from "../lib/entry-draft";
 import { rememberCheckoutNext, takeCheckoutNext, trustedCheckoutNext } from "../lib/checkout-intent";
+import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import "./AuthEntry.css";
 
 const OAUTH_NEXT = "kikoa.oauth.next";
@@ -92,7 +93,7 @@ export function Login() {
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
   const changeMode = () => { setForgot(!forgot); setSent(false); setErr(null); };
-  return <AuthFrame title={forgot ? "Reset your password" : "Welcome back"} sub={forgot ? "We'll email you a secure reset link." : trustedCheckoutNext(next) ? "Sign in to continue to your selected plan." : "Continue building your project."}>
+  return <AuthFrame title={forgot ? "Reset your password" : "Welcome back"} sub={forgot ? "We'll email you a secure reset link." : trustedCheckoutNext(next) ? (next === COIN_TOP_UP_PATH ? "Sign in to continue to Coin checkout." : "Sign in to continue to your selected plan.") : "Continue building your project."}>
     {errorText(err)}
     {!forgot && <GoogleButton next={next} onError={setErr} />}
     {sent ? <p className="k-auth-notice" role="status">If an account exists for {email}, a reset link is on its way.</p> :
@@ -130,9 +131,9 @@ export function Register() {
       }
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
-  return <AuthFrame title="Create an account" sub={building ? "Your project draft is ready." : checkout ? "Create an account to continue to your selected plan." : "Start building your project."}>
+  return <AuthFrame title="Create an account" sub={building ? "Your project draft is ready." : checkout ? (checkout === COIN_TOP_UP_PATH ? "Create an account to continue to Coin checkout." : "Create an account to continue to your selected plan.") : "Start building your project."}>
     {errorText(err)}
-    {pending ? <p className="k-auth-notice" role="status">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : checkout ? "Open the link in this browser to continue to your selected plan." : "After confirming you’ll land in your Studio."}</p> : <>
+    {pending ? <p className="k-auth-notice" role="status">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : checkout ? (checkout === COIN_TOP_UP_PATH ? "Open the link in this browser to continue to Coin checkout." : "Open the link in this browser to continue to your selected plan.") : "After confirming you’ll land in your Studio."}</p> : <>
       <GoogleButton next={next} consentRequired agree={agree} onError={setErr} />
       <form onSubmit={submit} className="k-auth-form">
         <EmailField email={email} onChange={setEmail} />

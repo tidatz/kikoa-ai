@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, ChevronDown, Menu } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Coins, Menu } from "lucide-react";
 import { Link } from "react-router";
-import { FAIR_USE } from "../components/PlanCards";
+import { canBuyCoins, COIN_TOP_UP_PATH, COIN_TOP_UP_PRICE_TZS } from "../lib/coin-top-up";
 import { useAuth } from "../lib/auth";
 import "./Pricing.css";
 
@@ -11,14 +11,13 @@ type Plan = {
   priceTzs: number;
   initialCredits: number;
   monthlyCredits: number | null;
-  dailyCap: number | null;
   maxProjects: number | null;
   maxConcurrentRuns: number;
   maxTeamMembers: number;
   features: string[];
   configured: boolean;
 };
-type Catalog = { currency: "TZS"; paymentsAvailable: boolean; plans: Plan[] };
+type Catalog = { currency: "TZS"; paymentsAvailable: boolean; coinTopUpPriceTzs?: number | null; coinTopUpAvailable?: boolean; plans: Plan[] };
 type CatalogState = "loading" | "live" | "unavailable";
 
 const CORE = ["ai_builder", "preview", "kikoa_hosting"];
@@ -33,7 +32,7 @@ const REFERENCE_PLANS: Plan[] = [
   { id: "pro", name: "Pro", priceTzs: 50000, initialCredits: 0, maxProjects: 30, maxConcurrentRuns: 2, maxTeamMembers: 1, features: PRO },
   { id: "business", name: "Business", priceTzs: 80000, initialCredits: 0, maxProjects: 60, maxConcurrentRuns: 3, maxTeamMembers: 10, features: TEAM },
   { id: "unlimited", name: "Unlimited", priceTzs: 150000, initialCredits: 0, maxProjects: null, maxConcurrentRuns: 4, maxTeamMembers: 25, features: [...TEAM, "priority"] },
-].map((p) => ({ ...p, monthlyCredits: null, dailyCap: null, configured: false }));
+].map((p) => ({ ...p, monthlyCredits: null, configured: false }));
 
 const FEATURE_LABELS: Record<string, string> = {
   ai_builder: "AI Builder workspace",
@@ -54,27 +53,26 @@ const projectsLabel = (p: Plan) => p.maxProjects == null ? "Expanded projects" :
 const teamsLabel = (p: Plan) => `${p.maxTeamMembers} team members`;
 const creditLabel = (p: Plan) => p.priceTzs === 0
   ? `${p.initialCredits} AI Coins once`
-  : p.monthlyCredits == null ? null : `${p.monthlyCredits.toLocaleString("en-TZ")} AI Coins / month`;
-const dailyLabel = (p: Plan) => p.dailyCap == null ? null : `${p.dailyCap.toLocaleString("en-TZ")} coins / day`;
+  : p.monthlyCredits == null ? null : `${p.monthlyCredits.toLocaleString("en-TZ")} AI Coins granted monthly`;
 
 function summary(p: Plan) {
   if (p.id === "free") return [creditLabel(p), projectsLabel(p)];
   if (p.id === "starter") return [projectsLabel(p), ...featureLabels(p, ["custom_domains"])];
   if (p.id === "business") return [projectsLabel(p), teamsLabel(p)];
-  if (p.id === "unlimited") return [teamsLabel(p), "Daily fair-use limit"];
+  if (p.id === "unlimited") return [teamsLabel(p), creditLabel(p)];
   return [projectsLabel(p), creditLabel(p)];
 }
 
 function highlights(p: Plan) {
   const builds = p.maxConcurrentRuns > 1 ? `${p.maxConcurrentRuns} concurrent builds` : "1 build at a time";
-  const limits = [creditLabel(p), dailyLabel(p)];
+  const grant = creditLabel(p);
   if (p.id === "free") return [creditLabel(p), projectsLabel(p), ...featureLabels(p, CORE)];
-  if (p.id === "pro") return [projectsLabel(p), builds, ...featureLabels(p, ["github_sync", "sandbox"]), ...limits];
-  if (p.id === "starter") return [projectsLabel(p), builds, ...featureLabels(p, ["custom_domains", "database", "deployments"]), ...limits];
+  if (p.id === "pro") return [projectsLabel(p), builds, ...featureLabels(p, ["github_sync", "sandbox"]), grant];
+  if (p.id === "starter") return [projectsLabel(p), builds, ...featureLabels(p, ["custom_domains", "database", "deployments"]), grant];
   if (p.id === "business" || p.id === "unlimited") {
-    return [projectsLabel(p), teamsLabel(p), builds, ...featureLabels(p, ["github_sync", "sandbox"]), ...limits];
+    return [projectsLabel(p), teamsLabel(p), builds, ...featureLabels(p, ["github_sync", "sandbox"]), grant];
   }
-  return [projectsLabel(p), builds, ...limits, ...featureLabels(p, Object.keys(FEATURE_LABELS))];
+  return [projectsLabel(p), builds, grant, ...featureLabels(p, Object.keys(FEATURE_LABELS))];
 }
 
 const asList = (rows: (string | null)[]) => rows.filter((row): row is string => typeof row === "string");
@@ -87,7 +85,7 @@ function isCatalog(value: unknown): value is Catalog {
   return catalog.currency === "TZS" && typeof catalog.paymentsAvailable === "boolean" &&
     Array.isArray(catalog.plans) && catalog.plans.every((p) => p && typeof p.id === "string" &&
       typeof p.name === "string" && validNumber(p.priceTzs) && validNumber(p.initialCredits) &&
-      validLimit(p.monthlyCredits) && validLimit(p.dailyCap) && validLimit(p.maxProjects) &&
+      validLimit(p.monthlyCredits) && validLimit(p.maxProjects) &&
       validNumber(p.maxConcurrentRuns) && validNumber(p.maxTeamMembers) && Array.isArray(p.features) &&
       p.features.every((feature) => typeof feature === "string") && typeof p.configured === "boolean");
 }
@@ -128,6 +126,7 @@ export default function Pricing() {
 
   const paidNotReady = catalogState === "live" &&
     (!catalog?.paymentsAvailable || !plans.some((p) => p.priceTzs > 0 && p.configured));
+  const coinCheckoutOpen = catalogState === "live" && canBuyCoins(catalog);
   const allowedPartial = catalogState === "live" && !paidNotReady &&
     plans.some((p) => p.priceTzs > 0 && !p.configured);
 
@@ -155,6 +154,16 @@ export default function Pricing() {
           <h1>Pricing</h1>
           <p>Monthly plans in Tanzanian shillings. Pay by mobile money with Snippe.</p>
         </div>
+
+        <section className="k-pricing-topup" aria-labelledby="k-pricing-topup">
+          <span className="k-pricing-topup-icon" aria-hidden="true"><Coins size={22} /></span>
+          <div>
+            <h2 id="k-pricing-topup">Buy AI Coins</h2>
+            <p>{tsh(COIN_TOP_UP_PRICE_TZS)} per Coin. Top up without changing your plan.</p>
+          </div>
+          {coinCheckoutOpen ? <Link className="k-pricing-topup-link" to={COIN_TOP_UP_PATH}>Buy Coins <ArrowRight size={17} aria-hidden="true" /></Link>
+            : <span className="k-pricing-topup-status">{catalogState === "loading" ? "Checking checkout…" : "Checkout unavailable"}</span>}
+        </section>
 
         <div className="k-pricing-plans" aria-label="KIKOA plans">
           {plans.map((plan) => {
@@ -204,8 +213,7 @@ export default function Pricing() {
 
         <details className="k-pricing-fineprint">
           <summary>Plan and billing notes</summary>
-          <p>{FAIR_USE}</p>
-          <p>AI Coins are used for plans, builds, and changes. The cost is shown before each AI task. Preview, automated checks, and hosting do not use coins. Free coins are granted once, not every month. KIKOA refunds failed AI tasks that produce nothing usable.</p>
+          <p>AI Coins are used for plans, builds, and changes. The cost is shown before each AI task. Preview, automated checks, and hosting do not use coins. Free Coins are granted once. Monthly package Coins are a grant, not a spending limit. AI use draws from your available balance with no daily or monthly Coin spending cap. Your package still controls feature access and project limits. KIKOA refunds failed AI tasks that produce nothing usable.</p>
           <p>Payments are in TZS only through Snippe (M-Pesa, Airtel Money, Mixx by Yas or Halotel). If a subscription lapses, projects are kept and Free limits apply until renewal.</p>
         </details>
         <footer className="k-pricing-footer">

@@ -4,7 +4,7 @@ import { api } from "./api";
 
 export interface Me {
   user: { id: string; email: string; name: string | null; role: "super_admin" | "admin" | "user"; emailVerified: boolean };
-  plan: any; planState: string; subscription: any; dailyCap: number | null; monthlyCap: number | null;
+  plan: any; planState: string; subscription: any;
   features: string[]; balance: number; usedToday: number; usedThisPeriod: number;
 }
 

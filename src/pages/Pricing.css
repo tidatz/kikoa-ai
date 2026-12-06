@@ -103,3 +103,18 @@
 .k-pricing-pay svg { flex: none; }
 .k-pricing-status { margin-top: 12px; color: #b5c9e7; font-size: 14px; }
 .k-pricing-account-link { justify-self: center; color: #234b95; text-decoration: underline; text-underline-offset: 3px; font-size: 14px; }
+
+
+.k-pricing-topup {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  margin-bottom: clamp(12px, 2.5vw, 20px); padding: clamp(10px, 2.5vw, 16px);
+  border: 1px solid #afd9ec; border-radius: clamp(10px, 2vw, 17px); background: #eefaff;
+}
+.k-pricing-topup-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 10px; background: #daf1ff; color: #194d92; }
+.k-pricing-topup > div { flex: 1; min-width: min(135px, 100%); }
+.k-pricing-topup h2 { margin: 0; color: #122650; font-size: clamp(16px, 3.8vw, 23px); font-weight: 790; letter-spacing: -.035em; }
+.k-pricing-topup p { margin: 2px 0 0; color: #354d67; font-size: clamp(12px, 2.8vw, 15px); }
+.k-pricing-topup-link { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 9px; background: #0648ed; color: white; font-size: 14px; font-weight: 750; }
+.k-pricing-topup-link:hover { background: #0739c2; }
+.k-pricing-topup-status { color: #354d67; font-size: 12px; }
+@media(max-width:360px){.k-pricing-topup-link{flex:1 0 100%}}

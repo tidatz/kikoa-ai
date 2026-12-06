@@ -13,6 +13,7 @@ import { recoverJobs } from "../jobs.ts";
 import { confirmPaymentWithProvider, processSubscriptionLifecycle } from "../billing/subscriptions.ts";
 import { getSetting } from "../settings.ts";
 import { snippeConfig } from "../billing/snippe.ts";
+import { COIN_TOPUP_PRICE_TZS } from "../billing/coin-topup.ts";
 
 export const publicRoutes = new Hono();
 
@@ -21,12 +22,11 @@ publicRoutes.get("/api/health", (c) => c.json({ ok: true, service: "kikoa-api", 
 publicRoutes.get("/api/public/plans", async (c) => {
   const plans = await asSystem((tx) => tx.select().from(subscriptionPlans).where(eq(subscriptionPlans.isActive, true)).orderBy(subscriptionPlans.sort));
   const cfg = await snippeConfig();
-  const starterCap = plans.find((p: any) => p.id === "starter")?.dailyCap ?? null;
   return ok(c, {
-    currency: "TZS", paymentsAvailable: !!cfg.apiKey && !!cfg.webhookSecret,
+    currency: "TZS", coinTopUpPriceTzs: COIN_TOPUP_PRICE_TZS, paymentsAvailable: !!cfg.apiKey && !!cfg.webhookSecret,
     plans: plans.map((p: any) => ({
       id: p.id, name: p.name, priceTzs: p.priceTzs, initialCredits: p.initialCredits, monthlyCredits: p.monthlyCredits,
-      dailyCap: p.id === "unlimited" && starterCap != null ? Math.min(p.dailyCap ?? starterCap, starterCap) : p.dailyCap,
+      dailyCap: null,
       maxProjects: p.maxProjects, maxConcurrentRuns: p.maxConcurrentRuns, maxTeamMembers: p.maxTeamMembers, features: p.features, configured: isPlanConfigured(p),
     })),
   });

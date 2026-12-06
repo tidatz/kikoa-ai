@@ -53,8 +53,8 @@ export default function Overview() {
         <div className="studio-stats">
           <Stat icon={<CircleDollarSign size={17} aria-hidden="true" />} label="Current package" value={me.plan?.name ?? "—"} detail={planMessage} />
           <Stat icon={<Coins size={17} aria-hidden="true" />} label="AI Coins available" value={me.balance.toLocaleString()} detail={starterCredits != null ? `Free starts with ${starterCredits} Coins, granted once.` : "Balance from your account."} />
-          <Stat icon={<Activity size={17} aria-hidden="true" />} label="Used today" value={me.usedToday.toLocaleString()} detail={me.dailyCap != null ? `of ${me.dailyCap} daily limit` : "No daily limit shown."} />
-          <Stat icon={<Layers3 size={17} aria-hidden="true" />} label={me.plan?.id === "free" ? "Projects" : "Used this period"} value={me.plan?.id === "free" ? data?.totals.projects ?? "—" : me.usedThisPeriod.toLocaleString()} detail={me.plan?.id === "free" ? `${data?.totals.published ?? 0} published` : me.monthlyCap != null ? `of ${me.monthlyCap} monthly allowance` : "Allowance not configured"} />
+          <Stat icon={<Activity size={17} aria-hidden="true" />} label="Used today" value={me.usedToday.toLocaleString()} detail="AI Coin transactions today." />
+          <Stat icon={<Layers3 size={17} aria-hidden="true" />} label={me.plan?.id === "free" ? "Projects" : "Used this period"} value={me.plan?.id === "free" ? data?.totals.projects ?? "—" : me.usedThisPeriod.toLocaleString()} detail={me.plan?.id === "free" ? `${data?.totals.published ?? 0} published` : "AI Coins spent during this billing period."} />
         </div>
       </section>}
 

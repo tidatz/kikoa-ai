@@ -4,7 +4,7 @@ import type { Tx } from "../db.ts";
 
 export type Plan = typeof subscriptionPlans.$inferSelect;
 
-export const isPlanConfigured = (p: Plan) => p.id === "free" || (p.monthlyCredits != null && p.dailyCap != null);
+export const isPlanConfigured = (p: Plan) => p.id === "free" || (p.monthlyCredits != null && p.monthlyCredits > 0);
 
 /**
  * Resolves the plan whose limits apply right now. An expired or unpaid subscription falls
@@ -25,13 +25,8 @@ export async function entitlements(tx: Tx, userId: string) {
     else if (p && ["active", "past_due"].includes(sub.status) && Date.now() < graceEnd) { plan = p; state = "grace"; }
     else state = "expired";
   }
-  // Fair-use rule: Unlimited's daily ceiling never exceeds Starter's daily ceiling.
-  let dailyCap = plan.dailyCap;
-  if (plan.id === "unlimited") {
-    const starterCap = byId.starter?.dailyCap ?? null;
-    dailyCap = starterCap == null ? dailyCap : Math.min(dailyCap ?? starterCap, starterCap);
-  }
-  return { subscription: sub ?? null, plan, state, dailyCap, monthlyCap: plan.monthlyCredits, features: (plan.features as string[]) ?? [] };
+  // Null compatibility fields: older clients can still read usage stats, but grants are not spending caps.
+  return { subscription: sub ?? null, plan, state, dailyCap: null, monthlyCap: null, features: (plan.features as string[]) ?? [] };
 }
 
 export function hasFeature(ent: Awaited<ReturnType<typeof entitlements>>, f: string) {

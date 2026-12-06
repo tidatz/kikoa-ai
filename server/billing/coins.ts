@@ -2,12 +2,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { coinAccounts, coinTransactions } from "../../db/schema.ts";
 import { asSystem, type Tx } from "../db.ts";
 import { payment } from "../http.ts";
-import { coinsUsedSince, entitlements } from "./entitlements.ts";
 
 /**
  * Atomically reserves coins for a chargeable AI task. The account row is locked FOR UPDATE so
  * parallel requests cannot spend the same balance; the CHECK constraint forbids negatives.
- * Plan daily and monthly ceilings are enforced here, server-side.
+ * The available balance is the only coin-usage limit. Features and other plan
+ * entitlements remain enforced separately at their entry points.
  */
 export async function reserveCoins(opts: {
   userId: string; amount: number; jobId: string; projectId?: string | null; reason: string;
@@ -17,20 +17,6 @@ export async function reserveCoins(opts: {
     const lock: any = await tx.execute(sql`select balance from coin_accounts where user_id = ${opts.userId} for update`);
     const acct = (lock.rows ?? lock)[0];
     if (!acct) throw payment("No AI Coin account found.");
-    const ent = await entitlements(tx, opts.userId);
-    if (ent.dailyCap != null) {
-      const used = await coinsUsedSince(tx, opts.userId, "day");
-      if (used + opts.amount > ent.dailyCap) {
-        throw payment(`Daily usage ceiling reached (${used}/${ent.dailyCap} coins today on ${ent.plan.name}). It resets at midnight East Africa Time.`,
-          { reason: "daily_cap", used, cap: ent.dailyCap });
-      }
-    }
-    if (ent.monthlyCap != null && ent.subscription?.currentPeriodStart && ent.plan.id !== "free") {
-      const used = await coinsUsedSince(tx, opts.userId, new Date(ent.subscription.currentPeriodStart));
-      if (used + opts.amount > ent.monthlyCap) {
-        throw payment(`Monthly allowance reached (${used}/${ent.monthlyCap} coins this period).`, { reason: "monthly_cap", used, cap: ent.monthlyCap });
-      }
-    }
     if (Number(acct.balance) < opts.amount) {
       throw payment(`This task needs ${opts.amount} AI Coins but your balance is ${acct.balance}.`, { reason: "balance", balance: acct.balance, needed: opts.amount });
     }
@@ -66,7 +52,7 @@ export async function refundJob(jobId: string, reason: string) {
 }
 
 export async function grantCoins(tx: Tx, opts: {
-  userId: string; amount: number; type: "monthly_grant" | "adjustment" | "initial_grant" | "expire";
+  userId: string; amount: number; type: "monthly_grant" | "topup_grant" | "adjustment" | "initial_grant" | "expire";
   reason: string; idempotencyKey: string; paymentId?: string; createdBy?: string;
 }) {
   const [dup] = await tx.select().from(coinTransactions).where(eq(coinTransactions.idempotencyKey, opts.idempotencyKey));
