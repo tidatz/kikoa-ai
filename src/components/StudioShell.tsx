@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { Outlet, Link, useLocation, useNavigate } from "react-router";
-import { ArrowUpRight, ChevronRight, Coins, CreditCard, Database, FolderKanban, Globe2, LayoutDashboard, LayoutTemplate, LogOut, Menu, Plug, Plus, Rocket, Settings, Shield, X, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Coins, CreditCard, Database, FolderKanban, Globe2, LogOut, Menu, Plug, Plus, Rocket, Settings, Shield, X, type LucideIcon } from "lucide-react";
 import { Logo, Notice } from "./ui";
 import { useAuth, isAdmin, type Me } from "../lib/auth";
 import "./studio.css";
@@ -8,9 +8,7 @@ import "./studio.css";
 type NavItem = { to: string; label: string; icon: LucideIcon };
 const NAV: { label: string; items: NavItem[] }[] = [
   { label: "WORKSPACE", items: [
-    { to: "/app", label: "Overview", icon: LayoutDashboard },
-    { to: "/app/projects", label: "My projects", icon: FolderKanban },
-    { to: "/app/templates", label: "Templates", icon: LayoutTemplate },
+    { to: "/build#recent", label: "My projects", icon: FolderKanban },
   ] },
   { label: "INFRASTRUCTURE", items: [
     { to: "/app/domains", label: "Domains", icon: Globe2 },
@@ -24,7 +22,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
   ] },
 ];
 const adminRoute: NavItem = { to: "/app/admin", label: "Admin", icon: Shield };
-const newRoute = "/app/projects/new";
+const newRoute = "/build";
 
 function Brand() {
   return <span className="studio-brand"><Logo size={29} /><small>STUDIO</small></span>;
@@ -66,14 +64,14 @@ export default function StudioShell() {
   return (
     <div className="studio-shell">
       <aside className="studio-sidebar">
-        <Link to="/app" className="studio-sidebar-brand" aria-label="KIKOA Studio home"><Brand /></Link>
+        <Link to="/build" className="studio-sidebar-brand" aria-label="KIKOA Studio home"><Brand /></Link>
         <Link to={newRoute} aria-current={active(newRoute) ? "page" : undefined} className="studio-primary studio-primary-link studio-new"><Plus size={18} aria-hidden="true" /> New project</Link>
         <div className="studio-nav-scroll scroll-thin">{navigation()}</div>
         <Account me={me} onLogout={signOut} />
       </aside>
 
       <header className="studio-mobile-head">
-        <Link to="/app" aria-label="KIKOA Studio home"><Brand /></Link>
+        <Link to="/build" aria-label="KIKOA Studio home"><Brand /></Link>
         <div>
           {me && <Link to="/app/billing" className="studio-mobile-coins" aria-label={`${me.balance} AI Coins, view billing`}><Coins size={15} aria-hidden="true" />{me.balance}</Link>}
           <button type="button" ref={menuButton} className="studio-menu-toggle" aria-label="Open Studio menu" aria-haspopup="dialog" onClick={() => menuRef.current?.showModal()}><Menu size={21} aria-hidden="true" /></button>
@@ -82,7 +80,7 @@ export default function StudioShell() {
 
       <dialog ref={menuRef} className="studio-menu-dialog" aria-label="Studio menu" onClose={() => menuButton.current?.focus()} onClick={(e) => { if (e.target === menuRef.current) close(); }}>
         <div className="studio-drawer">
-          <div className="studio-drawer-head"><Link to="/app" onClick={close}><Brand /></Link><button className="studio-menu-toggle" type="button" onClick={close} aria-label="Close Studio menu"><X size={21} aria-hidden="true" /></button></div>
+          <div className="studio-drawer-head"><Link to="/build" onClick={close}><Brand /></Link><button className="studio-menu-toggle" type="button" onClick={close} aria-label="Close Studio menu"><X size={21} aria-hidden="true" /></button></div>
           <Link to={newRoute} aria-current={active(newRoute) ? "page" : undefined} onClick={close} className="studio-primary studio-primary-link studio-new"><Plus size={18} aria-hidden="true" /> New project</Link>
           <div className="studio-nav-scroll scroll-thin">{navigation()}</div>
           <Account me={me} onLogout={signOut} onNavigate={close} />

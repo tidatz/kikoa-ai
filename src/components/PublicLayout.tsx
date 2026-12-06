@@ -13,7 +13,7 @@ export default function PublicLayout({ children }: { children: ReactNode }) {
           <nav className="flex items-center gap-1 sm:gap-2 text-sm">
             <NavLink to="/pricing" className={({ isActive }) => cx("px-3 py-2 rounded-lg hidden sm:block", isActive ? "text-white" : "text-muted hover:text-white")}>Pricing</NavLink>
             {signedIn ? (
-              <Link to="/app" className="h-9 px-4 inline-flex items-center rounded-lg bg-blue hover:bg-blue-600 font-medium">Open Studio</Link>
+              <Link to="/build" className="h-9 px-4 inline-flex items-center rounded-lg bg-blue hover:bg-blue-600 font-medium">Open Studio</Link>
             ) : (
               <>
                 <Link to="/login" className="px-3 py-2 text-muted hover:text-white">Sign in</Link>

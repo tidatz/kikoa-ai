@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { getStore } from "@netlify/blobs";
@@ -18,9 +19,9 @@ import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlement
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
 import { runStaticChecks, summarize } from "../engine/qa.ts";
 import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
-import { attachmentName, attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
+import { attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
 import { resolveReferences } from "../attachments.ts";
-import { BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../src/lib/attachment-limits.ts";
+import { attachmentPath, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../src/lib/attachment-limits.ts";
 import { sign, randomToken } from "../crypto.ts";
 import { rateLimit } from "../ratelimit.ts";
 import { syncToGitHub } from "../infra/github.ts";
@@ -90,16 +91,23 @@ const ReferenceInput = z.array(z.object({ key: z.string().max(200).optional(), u
   .refine(r => Boolean(r.key) !== Boolean(r.url), "Choose one file or URL for each reference."))
   .max(BUILDER_REFERENCE_LIMIT).default([]);
 
-projectRoutes.post("/uploads", rateLimit("upload", 20, 60_000), async (c) => {
+projectRoutes.post("/uploads", rateLimit("upload", 20, 60_000), bodyLimit({
+  maxSize: BUILDER_IMAGE_BYTE_LIMIT + 32_768,
+  onError: c => c.json({ ok: false, error: { code: "upload_too_large", message: "Images must be 3 MB or less and other files 1 MB or less." } }, 413),
+}), async (c) => {
   const u = userOf(c);
   const form = await c.req.formData().catch(() => null);
   const file = form?.get("file");
-  if (!(file instanceof File)) throw bad("Attach a file in the 'file' field.");
-  const name = attachmentName(file.name);
+  if (!(file instanceof File) || form?.getAll("file").length !== 1) throw bad("Attach one file per upload.");
+  const suppliedPath = form.get("relativePath");
+  if (suppliedPath != null && typeof suppliedPath !== "string") throw bad("The attachment path is invalid.");
+  const name = attachmentPath(suppliedPath || file.name);
+  if (!name || name.split("/").at(-1) !== file.name) throw bad("The attachment name or folder path is invalid or excluded.");
+
   const type = attachmentType(name, file.type);
   const image = isImageType(type);
   const text = isTextType(type);
-  if (!text && !image && type !== "application/pdf") throw bad("Supported: PNG, JPEG, WebP, GIF, PDF and UTF-8 text or code files.");
+  if (!text && !image && type !== "application/pdf") throw bad("Attach a PNG, JPEG, WebP, GIF, PDF, or supported UTF-8 text or source file. ZIP and Office files are not supported.");
   if (file.size > (image ? BUILDER_IMAGE_BYTE_LIMIT : BUILDER_DOCUMENT_BYTE_LIMIT)) throw bad(image ? "Images must be 3 MB or less." : "Documents must be 1 MB or less.");
   const bytes = Buffer.from(await file.arrayBuffer());
   if (!validAttachmentBytes(bytes, type)) throw bad("The uploaded file is empty, not UTF-8, or does not match its declared format.");
@@ -133,12 +141,23 @@ const NewProject = z.object({
 projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (c) => {
   const u = userOf(c);
   const input = await body(c, NewProject);
-  const pricing = await getSetting("ai.pricing");
-  const attachments = await resolveReferences(u.id, input.references);
   // Stable, tenant-scoped ID: retries cannot create a second project or use a different account's draft.
   const entryHash = input.entryId ? createHash("sha256").update(JSON.stringify([u.id, input.entryId])).digest("hex") : null;
   const entryProjectId = entryHash ? stableUuid(entryHash) : null;
   const key = entryProjectId ? `entry-${entryProjectId}` : idem(c);
+  // Once a first send has already saved the same draft, retrying shouldn't depend
+  // on an old client's attachment list or on a network reference still being available.
+  if (entryProjectId) {
+    const prior = await asUser(u.id, async (tx) => {
+      const [project] = await tx.select().from(projects).where(and(eq(projects.id, entryProjectId), eq(projects.ownerId, u.id)));
+      if (!project) return null;
+      const [job] = await tx.select({ id: jobRuns.id }).from(jobRuns).where(and(eq(jobRuns.projectId, project.id), eq(jobRuns.idempotencyKey, key!)));
+      return job ? { project, jobId: job.id } : null;
+    });
+    if (prior) return ok(c, prior);
+  }
+  const pricing = await getSetting("ai.pricing");
+  const attachments = await resolveReferences(u.id, input.references);
   const { project, spec } = await asUser(u.id, async (tx) => {
     if (entryProjectId) {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${u.id}, 0))`);

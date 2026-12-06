@@ -1,19 +1,64 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, ArrowUp, CreditCard, Workflow, X } from "lucide-react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { ArrowRight, ArrowUp, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
-import TemplateView from "./EntryTemplate";
+import { starterSource } from "../lib/starter-source";
+import EntryRecent from "../components/EntryRecent";
+import AttachmentPicker, { prepareBuilderAttachments, uploadBuilderAttachments, type AttachmentSelection } from "../components/AttachmentPicker";
+import { BUILDER_PROMPT_LIMIT } from "../lib/attachment-limits";
+import { readEntryFiles, saveEntryFiles } from "../lib/entry-files";
 import "./Entry.css";
 
 const nextParam = encodeURIComponent(continueUrl);
 export default function BuildEntry() {
-  const { ready, signedIn } = useAuth();
+  const auth = useAuth();
+  return <BuildScreen key={auth.ready ? auth.me?.user.id ?? "guest" : "loading"} />;
+}
+
+function BuildScreen() {
+  const { ready, signedIn, me, logout } = useAuth();
+  const location = useLocation();
   const nav = useNavigate();
   const [params] = useSearchParams();
-  const [draft, setDraft] = useState(() => readEntry() ?? emptyEntry());
+  const [draft, setDraft] = useState(() => {
+    const saved = readEntry();
+    return saved && (!saved.ownerId || saved.ownerId === me?.user.id) ? saved : emptyEntry();
+  });
+  const [files, setFiles] = useState<File[]>([]);
+  const [staging, setStaging] = useState(() => Boolean(draft.attachmentCount));
+  const [fileError, setFileError] = useState("");
+  const [missingFiles, setMissingFiles] = useState(false);
+  const [storageOK, setStorageOK] = useState(true);
+  const [templateError, setTemplateError] = useState("");
+  const copyId = useRef<{template: string; id: string} | null>(null);
+  const fileKey = useRef(draft.attachmentDraftId);
+  const selectionLock = useRef(false);
+  const stagedUploads = useRef<{ id: string; references: { key: string }[] } | null>(null);
+  const menuRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!ready) return;
+    if (!fileKey.current || !draft.attachmentCount) { setStaging(false); return; }
+    let mounted = true;
+    const key = fileKey.current;
+    setStaging(true);
+    readEntryFiles(key).then(saved => {
+      if (!mounted) return;
+      if (!saved?.length || saved.length !== draft.attachmentCount) setMissingFiles(true);
+      else setFiles(saved);
+    }).catch(() => { if (mounted) setMissingFiles(true); })
+      .finally(() => { if (mounted) setStaging(false); });
+    return () => { mounted = false; };
+    // Read the original stored draft once on navigation and auth return.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+  useEffect(() => {
+    if (!["#recent", "#templates"].includes(location.hash) || (location.hash === "#recent" && !ready)) return;
+    const frame = requestAnimationFrame(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [location.hash, ready, signedIn]);
   const [filter, setFilter] = useState("All");
   const [preview, setPreview] = useState<EntryTemplate | null>(null);
   const [intro, setIntro] = useState(false);
@@ -32,49 +77,125 @@ export default function BuildEntry() {
     if (show && !dialog.current?.open) dialog.current?.showModal();
     if (!show && dialog.current?.open) dialog.current.close();
   }, [show]);
-  const close = () => { setIntro(false); setPreview(null); requestAnimationFrame(() => opener.current?.focus()); };
+  const close = () => { if (submitting.current) return; setTemplateError(""); setIntro(false); setPreview(null); requestAnimationFrame(() => opener.current?.focus()); };
 
+  const store = (d: EntryDraft) => {
+    const ownedDraft = { ...d, ownerId: me?.user.id ?? d.ownerId };
+    setDraft(ownedDraft);
+    return saveEntry(ownedDraft);
+  };
   const update = (idea: string, template: string) => {
     const d = { ...draft, id: draft.pending ? emptyEntry().id : draft.id, idea, template, pending: false };
-    setDraft(d); saveEntry(d); setStatus("");
+    store(d); setStatus("");
   };
-  const start = useCallback(async (d: EntryDraft) => {
+  const saveFiles = async (next: File[], notes: string[] = []) => {
+    if (selectionLock.current || submitting.current) return;
+    selectionLock.current = true;
+    setStaging(true);
+    stagedUploads.current = null;
+    setMissingFiles(false);
+    const key = fileKey.current ??= crypto.randomUUID();
+    setFiles(next);
+    // Let concurrent edits remain visible while IndexedDB commits.
+    updateAttachmentMetadata({ attachmentDraftId: next.length ? key : undefined, attachmentCount: next.length });
+    let persistent = true;
+    try { await saveEntryFiles(key, next); }
+    catch { persistent = false; }
+    setStorageOK(persistent || !next.length);
+    setFileError([...notes, ...(!persistent && next.length && !signedIn ? ["This browser couldn’t save files for sign-in. Remove them before continuing, or enable browser storage."] : [])].join(" "));
+    selectionLock.current = false;
+    setStaging(false);
+  };
+  const updateAttachmentMetadata = (metadata: Pick<EntryDraft, "attachmentDraftId" | "attachmentCount">) => {
+    const current = readEntry();
+    const known = current && current.id === draft.id ? current : draft;
+    store({ ...known, ...metadata, id: known.pending ? emptyEntry().id : known.id, pending: false });
+  };
+  const chooseAttachments = (selection: AttachmentSelection) => {
+    const picked = prepareBuilderAttachments(selection, files);
+    if (picked.files.length === files.length) setFileError(picked.notes.join(" "));
+    else void saveFiles(picked.files, picked.notes);
+  };
+  const start = useCallback(async (d: EntryDraft, selectedFiles: File[]) => {
     if (submitting.current) return;
     submitting.current = true; setBusy(true); setStatus("");
     const t = ENTRY_TEMPLATES.find(item => item.id === d.template);
     try {
+      if (d.attachmentCount && d.attachmentCount !== selectedFiles.length) throw new Error("Your saved files could not be restored. Replace them, or remove missing attachments to send the prompt.");
+      let upload = stagedUploads.current;
+      if (!upload || upload.id !== d.id) {
+        const parsed = await uploadBuilderAttachments({ files: selectedFiles, source: "files" }, []);
+        if (parsed.attachments.length !== selectedFiles.length) throw new Error(parsed.notes.join(" ") || "Some attachments could not be uploaded. Review them or try again.");
+        upload = { id: d.id, references: parsed.attachments.map(({ key }) => ({ key })) };
+        stagedUploads.current = upload;
+      }
       const name = t?.name ?? d.idea.trim().split(/\s+/).slice(0, 6).join(" ").slice(0, 70);
       const r = await api.post<{ project: { id: string } }>("/projects", {
-        name, idea: d.idea.trim(), projectType: t?.type, entryTemplate: t?.id, entryId: d.id, entryMaxCoins: d.maxCoins,
+        name, idea: d.idea.trim(), projectType: t?.type, entryTemplate: t?.id, entryId: d.id, entryMaxCoins: d.maxCoins, references: upload.references,
       }, { idempotent: d.id });
       clearEntry(d.id);
+      if (d.attachmentDraftId) void saveEntryFiles(d.attachmentDraftId, []).catch(() => {});
       nav(`/app/projects/${r.project.id}`, { replace: true });
     } catch (e) {
       setStatus(e instanceof Error ? e.message : "Could not open the project. Your idea is saved, so you can try again.");
     } finally { submitting.current = false; setBusy(false); }
   }, [nav]);
   useEffect(() => {
-    if (!ready || !signedIn || params.get("resume") !== "1" || resumed.current) return;
+    if (!ready || !signedIn || !me || params.get("resume") !== "1" || resumed.current || (draft.attachmentCount && files.length !== draft.attachmentCount)) return;
     resumed.current = true;
-    const saved = readEntry();
-    if (saved?.pending && saved.idea.trim().length >= 20) void start(saved);
-  }, [ready, signedIn, params, start]);
+    if (draft.pending && draft.idea.trim().length >= 20) {
+      const claimed = { ...draft, ownerId: me.user.id };
+      saveEntry(claimed);
+      void start(claimed, files);
+    }
+  }, [ready, signedIn, me, params, start, draft, files]);
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!ready || busy) return;
+    if (!ready || busy || staging || selectionLock.current) return;
+    if (signedIn && !me) { setStatus("Your sign-in is still loading. Try again shortly."); return; }
+    if (missingFiles || (!signedIn && files.length && !storageOK)) { setStatus("Resolve the attachment notice before sending."); return; }
     if (draft.idea.trim().length < 20) { setStatus("Describe your idea in at least 20 characters."); input.current?.focus(); return; }
-    const d = { ...draft, pending: true, idea: draft.idea.trim(), maxCoins: price ?? undefined };
-    const persisted = saveEntry(d);
-    setDraft(d);
-    if (signedIn) void start(d);
+    if (price === null) { setStatus("Couldn’t load the AI Coin price. Refresh before sending. Your draft is saved."); return; }
+    const d = { ...draft, ownerId: me?.user.id, pending: true, idea: draft.idea.trim(), maxCoins: price ?? undefined,
+      attachmentDraftId: files.length ? fileKey.current : undefined, attachmentCount: files.length };
+    const persisted = store(d);
+    if (signedIn) void start(d, files);
     else { if (!persisted) setStatus("This browser is blocking local storage. Allow it so your idea survives email confirmation."); opener.current = sendButton.current; setIntro(true); }
+  };
+
+  const useTemplate = async () => {
+    if (!preview) return;
+    if (!signedIn) {
+      update(preview.idea, preview.id); close();
+      requestAnimationFrame(() => { input.current?.focus(); input.current?.scrollIntoView({ block: "center" }); });
+      return;
+    }
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true); setTemplateError("");
+    if (copyId.current?.template !== preview.id) copyId.current = { template: preview.id, id: crypto.randomUUID() };
+    try {
+      const result = await api.post<{ project: { id: string } }>(`/starters/${preview.id}/copy`, { copyId: copyId.current.id });
+      nav(`/app/projects/${result.project.id}`, { replace: true });
+    } catch (e) { setTemplateError(e instanceof Error ? e.message : "Could not open the template."); }
+    finally { submitting.current = false; setBusy(false); }
   };
 
   return <main className="k-builder">
     <header className="k-entry-head"><div>
       <Link to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
-      <Link to={signedIn ? "/app" : `/login?next=${encodeURIComponent("/build")}`}>{signedIn ? "Studio" : "sign in"}</Link>
+      {signedIn ? <div className="k-entry-account">
+        <Link to="/app/billing" className="k-entry-coins" aria-label="View AI Coins">{me?.balance ?? "…"} AI Coins</Link>
+        <details className="k-entry-menu" ref={menuRef}><summary aria-label="Open workspace menu"><Menu size={21} /></summary>
+          <nav aria-label="Workspace menu" onClick={() => { if (menuRef.current) menuRef.current.open = false; }}>
+            <Link to="#recent">Recent projects</Link><Link to="/app/databases">Databases</Link><Link to="/app/domains">Domains</Link>
+            <Link to="/app/settings?tab=integrations">Connectors</Link><Link to="/app/deployments">Deployments</Link><Link to="/app/billing">Billing & usage</Link>
+            <Link to="/app/settings">Settings</Link>{(me?.user.role === "admin" || me?.user.role === "super_admin") && <Link to="/app/admin">Admin</Link>}
+            <button type="button" onClick={async () => { await logout(); nav("/", { replace: true }); }}>Sign out</button>
+          </nav>
+        </details>
+      </div> : <Link to={`/login?next=${encodeURIComponent("/build")}`}>Sign in</Link>}
     </div></header>
     <section className="k-entry-hero">
       <div className="k-entry-stage">
@@ -83,21 +204,30 @@ export default function BuildEntry() {
         <form className="k-entry-composer" onSubmit={submit}>
           {draft.template && <button type="button" className="k-entry-chip" onClick={() => update(draft.idea, "")} aria-label="Remove selected template">{ENTRY_TEMPLATES.find(t => t.id === draft.template)?.name} <X size={13} /></button>}
           <textarea ref={input} value={draft.idea} onChange={e => update(e.target.value, draft.template)}
-            placeholder="Describe your website or app..." aria-label="Describe your website or app" maxLength={8000} rows={2} disabled={busy} />
-          <button type="submit" className="k-entry-send" ref={sendButton} disabled={!ready || busy} aria-label="Send first prompt"><ArrowUp aria-hidden /></button>
+            placeholder="Describe your website or app..." aria-label="Describe your website or app" maxLength={BUILDER_PROMPT_LIMIT} rows={2} disabled={!ready || busy} />
+          {files.length > 0 && <ul className="k-entry-attachments" aria-label="Attached references">{files.map((file, index) => <li key={`${file.name}-${index}`}>
+            <FileText size={14} aria-hidden /><span title={file.name}>{file.name}</span><button type="button" disabled={staging || busy}
+              aria-label={`Remove ${file.name}`} onClick={() => void saveFiles(files.filter((_, i) => i !== index))}><X size={14} aria-hidden /></button>
+          </li>)}</ul>}
+          <AttachmentPicker wrapperClassName="k-entry-add" className="k-entry-add-button" disabled={!ready || busy || staging} onSelect={chooseAttachments} />
+          <button type="submit" className="k-entry-send" ref={sendButton} disabled={!ready || busy || staging} aria-label="Send first prompt"><ArrowUp aria-hidden /></button>
         </form>
         {signedIn && price !== null && <p className="k-entry-status">Planning and the first build use up to {price} AI Coins.</p>}
+        {staging && <p className="k-entry-status" role="status">Preparing attachments…</p>}
+        {fileError && <p className="k-entry-status" role="alert">{fileError}</p>}
+        {missingFiles && <p className="k-entry-status" role="alert">The saved attachments aren’t available in this browser. Reattach them, or <button type="button" className="k-entry-inline" onClick={() => void saveFiles([])}>remove missing attachments</button>.</p>}
         {busy && <p className="k-entry-status" role="status">Opening your project…</p>}
         {status && <p className="k-entry-status" role="alert">{status}</p>}
       </div>
     </section>
-    <section className="k-gallery" aria-labelledby="k-gallery-title">
+    <EntryRecent enabled={ready && signedIn} />
+    <section className="k-gallery" id="templates" aria-labelledby="k-gallery-title">
       <h2 id="k-gallery-title">Start from a template</h2>
       <div className="k-filter" aria-label="Filter templates">
         {["All","Websites","Apps"].map(f => <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>{f}</button>)}
       </div>
       <div className="k-entry-grid">
-        {ENTRY_TEMPLATES.filter(t => filter === "All" || t.category === filter).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setPreview(t); }}>
+        {ENTRY_TEMPLATES.filter(t => filter === "All" || t.category === filter).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
           {t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
           : <img className={`k-thumb k-thumb-${t.id}`} src={`/kikoa/${t.id}.webp`} alt="" width="267" height="200" />}
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
@@ -109,10 +239,11 @@ export default function BuildEntry() {
       <div className="k-entry-dialog-head"><div><h2 id="k-dialog-title">{preview?.name ?? "Create an account to build your project."}</h2>{preview && <p>{preview.kind}</p>}</div>
         <button type="button" className="k-close" onClick={close} aria-label="Close"><X size={22} /></button></div>
       {preview ? <>
-        <TemplateView key={preview.id} template={preview} />
-        <footer><button className="k-primary" type="button" onClick={() => { update(preview.idea, preview.id); close(); requestAnimationFrame(() => { input.current?.focus(); input.current?.scrollIntoView({ block: "center" }); }); }}>Use this template <ArrowRight size={16} /></button></footer>
+        <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
+        {templateError && <p role="alert">{templateError}</p>}
+        <footer><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
-        <p className="k-auth-note">Your idea and template stay on this browser. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
+        <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>
       </> : null}
     </dialog>

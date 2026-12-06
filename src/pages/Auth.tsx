@@ -153,7 +153,7 @@ function NewPasswordForm({ onDone }: { onDone: () => void }) {
 
 export function ResetPassword() {
   const nav = useNavigate();
-  return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><NewPasswordForm onDone={() => nav("/app")} /></AuthFrame>;
+  return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><NewPasswordForm onDone={() => nav("/build")} /></AuthFrame>;
 }
 export function RecoveryGate({ children }: { children: ReactNode }) {
   const { recovery, clearRecovery, ready, signedIn, callbackType } = useAuth();
@@ -162,14 +162,14 @@ export function RecoveryGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (continued.current || !ready || !signedIn) return;
     let destination: string | null = null;
-    if (callbackType === "confirmation") destination = readEntry()?.pending ? continueUrl : "/app";
+    if (callbackType === "confirmation") destination = readEntry()?.pending ? continueUrl : "/build";
     if (callbackType === "oauth") {
       try {
         const intent = JSON.parse(localStorage.getItem(OAUTH_NEXT) ?? "null");
         localStorage.removeItem(OAUTH_NEXT);
         if (intent?.deadline > Date.now()) destination = authNext(intent.next);
       } catch { /* untrusted or unavailable storage */ }
-      destination ??= "/app";
+      destination ??= "/build";
     }
     if (destination) {
       continued.current = true;
