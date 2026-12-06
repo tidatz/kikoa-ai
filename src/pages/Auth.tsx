@@ -5,6 +5,7 @@ import { login, signup, requestPasswordRecovery, updateUser, oauthLogin, AuthErr
 import { Button, Input, Label, Notice, Modal } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { authNext, continueUrl, readEntry } from "../lib/entry-draft";
+import { rememberCheckoutNext, takeCheckoutNext, trustedCheckoutNext } from "../lib/checkout-intent";
 import "./AuthEntry.css";
 
 const OAUTH_NEXT = "kikoa.oauth.next";
@@ -91,7 +92,7 @@ export function Login() {
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
   const changeMode = () => { setForgot(!forgot); setSent(false); setErr(null); };
-  return <AuthFrame title={forgot ? "Reset your password" : "Welcome back"} sub={forgot ? "We'll email you a secure reset link." : "Continue building your project."}>
+  return <AuthFrame title={forgot ? "Reset your password" : "Welcome back"} sub={forgot ? "We'll email you a secure reset link." : trustedCheckoutNext(next) ? "Sign in to continue to your selected plan." : "Continue building your project."}>
     {errorText(err)}
     {!forgot && <GoogleButton next={next} onError={setErr} />}
     {sent ? <p className="k-auth-notice" role="status">If an account exists for {email}, a reset link is on its way.</p> :
@@ -109,6 +110,7 @@ export function Register() {
   const [params] = useSearchParams();
   const next = authNext(params.get("next"));
   const building = next === continueUrl;
+  const checkout = trustedCheckoutNext(next);
   const { refresh, signedIn, ready } = useAuth();
   const nav = useNavigate();
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
@@ -119,12 +121,18 @@ export function Register() {
     e.preventDefault(); setErr(null); setBusy(true);
     try {
       const u = await signup(email.trim(), password);
-      if (u.confirmedAt) { await login(email.trim(), password); await refresh(); nav(next, { replace:true }); } else setPending(true);
+      if (u.confirmedAt) { await login(email.trim(), password); await refresh(); nav(next, { replace:true }); }
+      else {
+        if (checkout) {
+          try { rememberCheckoutNext(window.localStorage, checkout, u.id); } catch { /* Storage is restricted in this browser. */ }
+        }
+        setPending(true);
+      }
     } catch (e) { setErr(authMessage(e)); } finally { setBusy(false); }
   };
-  return <AuthFrame title="Create an account" sub={building ? "Your project draft is ready." : "Start building your project."}>
+  return <AuthFrame title="Create an account" sub={building ? "Your project draft is ready." : checkout ? "Create an account to continue to your selected plan." : "Start building your project."}>
     {errorText(err)}
-    {pending ? <p className="k-auth-notice" role="status">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : "After confirming you’ll land in your Studio."}</p> : <>
+    {pending ? <p className="k-auth-notice" role="status">Check {email} for a confirmation link. {building ? "Open the link in this browser to continue your saved project." : checkout ? "Open the link in this browser to continue to your selected plan." : "After confirming you’ll land in your Studio."}</p> : <>
       <GoogleButton next={next} consentRequired agree={agree} onError={setErr} />
       <form onSubmit={submit} className="k-auth-form">
         <EmailField email={email} onChange={setEmail} />
@@ -156,13 +164,18 @@ export function ResetPassword() {
   return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><NewPasswordForm onDone={() => nav("/build")} /></AuthFrame>;
 }
 export function RecoveryGate({ children }: { children: ReactNode }) {
-  const { recovery, clearRecovery, ready, signedIn, callbackType } = useAuth();
+  const { recovery, clearRecovery, ready, signedIn, callbackType, me } = useAuth();
   const nav = useNavigate();
   const continued = useRef(false);
   useEffect(() => {
     if (continued.current || !ready || !signedIn) return;
     let destination: string | null = null;
-    if (callbackType === "confirmation") destination = readEntry()?.pending ? continueUrl : "/build";
+    if (callbackType === "confirmation") {
+      let checkout: string | null = null;
+      try { if (me?.user.id) checkout = takeCheckoutNext(window.localStorage, me.user.id); }
+      catch { /* Use the usual confirmed-account destination. */ }
+      destination = checkout ?? (readEntry()?.pending ? continueUrl : "/build");
+    }
     if (callbackType === "oauth") {
       try {
         const intent = JSON.parse(localStorage.getItem(OAUTH_NEXT) ?? "null");
@@ -175,7 +188,7 @@ export function RecoveryGate({ children }: { children: ReactNode }) {
       continued.current = true;
       if (window.location.pathname + window.location.search !== destination) nav(destination, { replace:true });
     }
-  }, [ready, signedIn, callbackType, nav]);
+  }, [ready, signedIn, callbackType, nav, me?.user.id]);
   return <>{children}
     <Modal open={recovery} onClose={clearRecovery} title="Set a new password"><NewPasswordForm onDone={clearRecovery} /></Modal>
   </>;

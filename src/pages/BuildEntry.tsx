@@ -186,6 +186,7 @@ function BuildScreen() {
     <header className="k-entry-head"><div>
       <Link to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
       {signedIn ? <div className="k-entry-account">
+        <Link to="/pricing" className="k-entry-pricing">Pricing</Link>
         <Link to="/app/billing" className="k-entry-coins" aria-label="View AI Coins">{me?.balance ?? "…"} AI Coins</Link>
         <details className="k-entry-menu" ref={menuRef}><summary aria-label="Open workspace menu"><Menu size={21} /></summary>
           <nav aria-label="Workspace menu" onClick={() => { if (menuRef.current) menuRef.current.open = false; }}>
@@ -195,7 +196,7 @@ function BuildScreen() {
             <button type="button" onClick={async () => { await logout(); nav("/", { replace: true }); }}>Sign out</button>
           </nav>
         </details>
-      </div> : <Link to={`/login?next=${encodeURIComponent("/build")}`}>Sign in</Link>}
+      </div> : <div className="k-entry-account"><Link to="/pricing" className="k-entry-pricing">Pricing</Link><Link className="k-entry-signin" to={`/login?next=${encodeURIComponent("/build")}`}>Sign in</Link></div>}
     </div></header>
     <section className="k-entry-hero">
       <div className="k-entry-stage">

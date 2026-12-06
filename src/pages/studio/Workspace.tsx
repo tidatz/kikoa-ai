@@ -366,7 +366,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
               </button>
             </div>
           </div>
-          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to="/app/billing">View billing</Link></p>}
+          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to="/pricing">View Pricing</Link></p>}
           {uploading && <p className="workspace-compose-hint" role="status">Uploading your references…</p>}
         </form>
       )}
@@ -700,7 +700,7 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
           <p className="text-sm font-semibold">Use a custom domain</p>
           {eligibleDomain
             ? <p className="text-[13px] text-muted mt-1">Buy a domain from a registrar, then <Link className="text-cyan" to={`/app/domains?project=${encodeURIComponent(project.id)}`}>connect it to this project</Link>. KIKOA does not charge for or register the domain.</p>
-            : <p className="text-[13px] text-muted mt-1">Custom domains require an eligible plan. <Link className="text-cyan" to="/app/billing">View plans</Link>.</p>}
+            : <p className="text-[13px] text-muted mt-1">Custom domains require an eligible plan. <Link className="text-cyan" to="/pricing">View Pricing</Link>.</p>}
         </div>
         {isSupabase && production && blocked && <Notice tone="warn">This app needs a verified production database. <Link to="/app/databases" className="text-cyan">Open Databases</Link>. Development credentials are never used for public releases.</Notice>}
         {latestTest?.status === "failed" && <Notice tone="warn">Latest checks failed ({latestTest.summary}). Resolve the issues before publishing.</Notice>}
