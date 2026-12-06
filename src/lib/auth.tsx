@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { getUser, handleAuthCallback, onAuthChange, logout as idLogout } from "@netlify/identity";
 import { api } from "./api";
 
@@ -21,6 +21,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [recovery, setRecovery] = useState(false);
   const [callbackMessage, setCallbackMessage] = useState<string | null>(null);
+  const callback = useRef<ReturnType<typeof handleAuthCallback> | null>(null);
 
   const refresh = useCallback(async () => {
     const u = await getUser();
@@ -33,7 +34,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     (async () => {
       try {
-        const r = await handleAuthCallback();
+        const r = await (callback.current ??= handleAuthCallback());
         if (r?.type === "recovery") setRecovery(true);
         if (r?.type === "confirmation") setCallbackMessage("Email confirmed. Welcome to KIKOA AI.");
         if (r?.type === "email_change") setCallbackMessage("Email address updated.");

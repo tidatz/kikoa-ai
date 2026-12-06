@@ -9,6 +9,7 @@ import { RESERVED_CONFIG, TECH_PROFILES } from "../engine/registry.ts";
 import { isPlanConfigured } from "../billing/entitlements.ts";
 import { recoverJobs } from "../jobs.ts";
 import { confirmPaymentWithProvider, processSubscriptionLifecycle } from "../billing/subscriptions.ts";
+import { getSetting } from "../settings.ts";
 import { snippeConfig } from "../billing/snippe.ts";
 
 export const publicRoutes = new Hono();
@@ -27,6 +28,11 @@ publicRoutes.get("/api/public/plans", async (c) => {
       maxProjects: p.maxProjects, maxConcurrentRuns: p.maxConcurrentRuns, maxTeamMembers: p.maxTeamMembers, features: p.features, configured: isPlanConfigured(p),
     })),
   });
+});
+
+publicRoutes.get("/api/public/entry-pricing", async (c) => {
+  const { plan, build } = await getSetting("ai.pricing");
+  return ok(c, { plan, build });
 });
 
 publicRoutes.get("/api/public/registry", (c) => ok(c, TECH_PROFILES));

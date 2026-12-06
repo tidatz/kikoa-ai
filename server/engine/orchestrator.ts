@@ -67,7 +67,7 @@ export async function runPlan(job: JobRow) {
   const analysis = await runAi({
     route: "requirements", agentRole: "product_analyst", system: ANALYST_SYSTEM, ctx: ctx(job),
     images: (brief.images ?? []).slice(0, 2),
-    prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\n${refText}`,
+    prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\nSelected starter: ${brief.entryTemplate || "none"}\n\n${refText}`,
   });
   const requirements = parseJson(analysis.text);
   await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
@@ -94,7 +94,7 @@ export async function runPlan(job: JobRow) {
     await tx.update(projects).set({ projectType: requirements.projectType ?? null, techProfile: architecture.techProfile, status: "plan_ready", statusDetail: null }).where(eq(projects.id, project.id));
   });
   const clar = (requirements.clarifications ?? []).length;
-  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — I will use the stated defaults unless you change them.` : ""}\n\nReview the plan and press **Start building** to continue.`, job.id);
+  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — I will use the stated defaults unless you change them.` : ""}${typeof brief.entryMaxCoins === "number" ? "\n\nPreparing your first build." : "\n\nReview the plan and press **Start building** to continue."}`, job.id);
   await appendMemory(project.id, `Plan v${spec.version} created (${architecture.techProfile}).`);
   return { specId: spec.id };
 }

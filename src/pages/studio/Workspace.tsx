@@ -42,6 +42,14 @@ export default function Workspace() {
   const activeJobId = data?.activeJob?.id ?? null;
   const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
   const job = useJobStream(activeJobId, onDone);
+  const waitingForFirstBuild = data?.project.status === "plan_ready" && !activeJobId &&
+    typeof data?.spec?.brief?.entryMaxCoins === "number";
+  useEffect(() => {
+    if (!waitingForFirstBuild) return;
+    const timer = setInterval(() => { reload(); reloadMsgs(); }, 2000);
+    const deadline = setTimeout(() => clearInterval(timer), 20000);
+    return () => { clearInterval(timer); clearTimeout(deadline); };
+  }, [waitingForFirstBuild, reload, reloadMsgs]);
 
   if (loading && !data) return <Spinner label="Opening workspace…" />;
   if (error) return <div className="p-6"><Notice tone="bad">{error}</Notice><Link to="/app/projects" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;

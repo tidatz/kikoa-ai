@@ -1,4 +1,3 @@
-import { Sandbox } from "@vercel/sandbox";
 import { platformSecret } from "./integrations.ts";
 import { unavailable } from "../http.ts";
 
@@ -35,6 +34,11 @@ const trim = (s: string) => (s.length > MAX_LOG ? `${s.slice(0, 2000)}\n…\n${s
 async function boot(timeoutMs: number, ports: number[] = []) {
   const c = await creds();
   if (!c) throw unavailable("The remote sandbox is not configured. A Super Admin must connect Vercel Sandbox credentials in Admin → Integrations.");
+  // Keep planning and static builds independent of the optional remote Sandbox SDK.
+  // Netlify's worker loads this module for every job, but only sandbox jobs need the SDK.
+  const { Sandbox } = await import("@vercel/sandbox").catch(() => {
+    throw unavailable("The remote sandbox could not start on this deployment.");
+  });
   return Sandbox.create({ ...c, timeout: timeoutMs, ports, resources: { vcpus: 2 } } as any);
 }
 
