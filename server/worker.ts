@@ -1,4 +1,5 @@
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
+import { ZURI_MIGRATION } from "./engine/zuri-booking.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
 import { projectDbModule, readBrowserDatabase } from "./infra/project-db-config.ts";
 import { and, eq, ne, desc, asc, sql } from "drizzle-orm";
@@ -126,6 +127,25 @@ async function runDeploy(job: JobRow) {
   if (production && project.techProfile === "static-supabase"
       && !(await readBrowserDatabase(project.id, "production"))) {
     return fail("Connect and verify a production database in Studio → Databases. The development database cannot be published.");
+  }
+  if (production && (Object.hasOwn(files, ZURI_MIGRATION) || files["booking.js"]?.includes("/rpc/zuri_request_booking"))) {
+    if (!files[ZURI_MIGRATION] || !(await readBrowserDatabase(project.id, "production"))) {
+      return fail("Zuri Stays needs its booking migration and a verified production database before publishing.");
+    }
+    const dbs: { environment: string; externalRef: string | null }[] = await asSystem((tx) => tx.select({
+      environment: databases.environment, externalRef: databases.externalRef,
+    }).from(databases).where(eq(databases.projectId, project.id)));
+    const prodRef = dbs.find(d => d.environment === "production")?.externalRef;
+    if (prodRef && dbs.some(d => d.environment === "development" && d.externalRef === prodRef)) {
+      return fail("Use separate Supabase projects for development and production so test bookings stay away from customers' bookings.");
+    }
+    const [applied] = await asSystem((tx) => tx.select({ id: databaseMigrations.id }).from(databaseMigrations)
+      .innerJoin(databases, eq(databases.id, databaseMigrations.databaseId)).where(and(
+        eq(databases.projectId, project.id), eq(databases.environment, "production"), eq(databases.status, "active"),
+        eq(databaseMigrations.name, ZURI_MIGRATION.split("/").pop()!), eq(databaseMigrations.status, "applied"),
+        eq(databaseMigrations.checksum, sha256(files[ZURI_MIGRATION])),
+      )).limit(1));
+    if (!applied) return fail("Apply the Zuri Stays booking migration to the production database before publishing. Then try again.");
   }
   if (dep.status === "checking") {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
