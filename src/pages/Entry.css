@@ -41,7 +41,12 @@
 @media(min-width:900px){.k-entry-grid{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start}.k-thumb{aspect-ratio:267/184}}
 .k-entry-dialog{color:var(--ink);border:1px solid #d3ddf2;border-radius:18px;padding:clamp(16px,4vw,28px);width:min(calc(100% - 24px),480px);max-height:92svh;overflow:auto;margin:auto;background:#fff;box-shadow:0 22px 90px #0006}
 .k-entry-dialog::backdrop{background:#06122bbf}
-.k-entry-preview{width:min(calc(100% - 24px),810px)}
+.k-entry-preview[open]{display:flex;flex-direction:column;width:min(calc(100% - 32px),1260px);height:calc(100dvh - 32px);max-height:calc(100dvh - 32px);overflow:hidden;padding:16px}
+.k-entry-preview .k-entry-dialog-head{flex:0 0 auto;align-items:center;margin-bottom:10px}
+.k-entry-preview .k-close{display:grid;place-items:center;min-width:44px;min-height:44px}
+.k-entry-preview footer{flex:0 0 auto;margin-top:10px;gap:8px 16px}
+.k-entry-preview .k-preview-note{color:#394663;font-size:13px;line-height:1.35;margin:0;margin-right:auto}
+@media(max-width:600px){.k-entry-preview[open]{width:100%;max-width:none;height:100dvh;max-height:none;margin:0;border:0;border-radius:0;padding:12px 12px max(12px,env(safe-area-inset-bottom))}.k-entry-preview h2{font-size:20px}.k-entry-preview footer .k-primary{justify-content:center;min-height:44px;width:100%}}
 .k-entry-dialog-head{display:flex;justify-content:space-between;align-items:start;gap:12px;margin-bottom:12px}
 .k-entry-dialog h2{font-size:24px;line-height:1.2}
 .k-entry-dialog p{margin-top:7px}
@@ -89,7 +94,7 @@
 .k-recent-label strong{font-size:14px}
 .k-recent-label small{font-size:11px;color:#53617e;margin-top:3px;text-transform:capitalize}
 .k-recent-grid a>svg{color:#2854bf}
-.k-entry-live-preview{display:block;border:1px solid #d3ddf2;border-radius:11px;width:100%;height:min(54svh,530px)}
+.k-entry-live-preview{display:block;border:1px solid #d3ddf2;border-radius:11px;width:100%;flex:1 1 0;min-height:0}
 .k-builder :is(button,a,summary):focus-visible{outline:2px solid #4c79f0;outline-offset:3px}
 @media(max-width:480px){.k-recent-grid{grid-template-columns:1fr}}
 .k-entry-composer>.k-entry-add{position:absolute}

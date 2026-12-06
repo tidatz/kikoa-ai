@@ -37,8 +37,8 @@ export async function writeFile(tx: Tx, projectId: string, path: string, content
  * Applies AI file operations as targeted edits. Patches must match exactly once, so the
  * model cannot silently rewrite unrelated code. Returns per-file results.
  */
-export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits: { maxFiles: number; maxBytes: number }, opts: { allowReserved?: boolean } = {}) {
-  const current = await filesMap(tx, projectId);
+export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits: { maxFiles: number; maxBytes: number }, opts: { allowReserved?: boolean; requireAll?: boolean } = {}) {
+  const current: Record<string, string> = Object.assign(Object.create(null), await filesMap(tx, projectId));
   const results: { path: string; op: string; ok: boolean; error?: string }[] = [];
   for (const op of ops) {
     let path: string;
@@ -46,7 +46,6 @@ export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits:
     if (path === RESERVED_CONFIG && !opts.allowReserved) { results.push({ path, op: op.op, ok: false, error: "reserved file managed by KIKOA" }); continue; }
     if (op.op === "delete") {
       delete current[path];
-      await tx.delete(projectFiles).where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)));
       results.push({ path, op: "delete", ok: true });
     } else if (op.op === "write") {
       current[path] = op.content;
@@ -66,10 +65,17 @@ export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits:
       results.push({ path, op: "patch", ok: true });
     }
   }
+  const failures = results.filter(r => !r.ok);
+  if (opts.requireAll && failures.length) {
+    throw bad(`No changes from this step were saved. Could not update: ${failures.slice(0, 3).map(r => r.path).join(", ")}.`);
+  }
   const total = Object.values(current).reduce((s, c) => s + Buffer.byteLength(c), 0);
   if (Object.keys(current).length > limits.maxFiles) throw bad(`Project would exceed ${limits.maxFiles} files.`);
   if (total > limits.maxBytes) throw bad(`Project would exceed ${Math.round(limits.maxBytes / 1000)} KB.`);
-  for (const r of results) if (r.ok && r.op !== "delete") await writeFile(tx, projectId, r.path, current[r.path]);
+  for (const path of new Set(results.filter(r => r.ok).map(r => r.path))) {
+    if (Object.hasOwn(current, path)) await writeFile(tx, projectId, path, current[path]);
+    else await tx.delete(projectFiles).where(and(eq(projectFiles.projectId, projectId), eq(projectFiles.path, path)));
+  }
   await tx.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
   return results;
 }

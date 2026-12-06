@@ -8,7 +8,7 @@ import { ANALYST_SYSTEM, ARCHITECT_SYSTEM, ENGINEER_SYSTEM, RETRIEVAL_SYSTEM, DE
 import { getSetting } from "../settings.ts";
 import { addEvent, setStage, type JobRow } from "../jobs.ts";
 import { applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
-import { availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
+import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
 import { runStaticChecks, summarize, type Check } from "./qa.ts";
 
 type Project = typeof projects.$inferSelect;
@@ -115,11 +115,12 @@ export async function runPlan(job: JobRow) {
     arch = await planArchitecture(true);
   }
   const architecture = parseJson(arch.text);
-  const chosen = profiles.find((p) => p.id === architecture.techProfile && p.usable);
-  if (!chosen) {
-    architecture.rationale = `${architecture.rationale ?? ""} (KIKOA switched to static-web because "${architecture.techProfile}" is not available for this account.)`;
-    architecture.techProfile = "static-web";
+  const profile = assessPlannedProfile(profiles, architecture.techProfile, requirements, architecture);
+  if (profile.reason) {
+    await assistantSay(project.id, profile.reason, job.id);
+    throw new Error(profile.reason);
   }
+  architecture.techProfile = profile.id;
   architecture.tasks = (architecture.tasks ?? []).slice(0, limits.maxTasksPerBuild);
   await asSystem(async (tx) => {
     await tx.update(projectSpecs).set({ architecture }).where(eq(projectSpecs.id, spec.id));
@@ -155,7 +156,7 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   });
   const { ops, summary } = parseOps(res.text);
   if (!ops.length) throw new Error("The engineer returned no file changes.");
-  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }));
+  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }, { requireAll: true }));
   for (const r of results) await addEvent(job.id, r.ok ? "file" : "file_error", `${r.op} ${r.path}${r.ok ? "" : ` — ${r.error}`}`, { path: r.path, op: r.op });
   return { results, summary };
 }
@@ -233,7 +234,7 @@ export async function runBuild(job: JobRow) {
   const ok = !qa.failedCritical.length && failedTasks === 0;
   await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : `${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""}`);
   await assistantSay(project.id, ok
-    ? `Build complete and checks passed (${qa.summary}). Checkpoint #${version.number} saved. Open the preview, request changes, or publish.`
+    ? `Build saved as checkpoint #${version.number}. ${qa.summary} Open the preview to verify your main workflows before publishing.`
     : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Your coins for this build were refunded. Describe what to fix, or press Resume to retry.`, job.id);
   return { ok, versionId: version.id, tests: qa.summary, error: ok ? undefined : qa.summary };
 }

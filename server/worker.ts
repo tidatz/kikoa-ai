@@ -139,7 +139,7 @@ async function runDeploy(job: JobRow) {
     }
     if (production) {
       await asSystem((tx) => tx.update(deployments).set({ status: "awaiting_approval" }).where(eq(deployments.id, dep.id)));
-      await deployLog(dep.id, "Checks passed. Waiting for your production approval.");
+      await deployLog(dep.id, "Waiting for production approval. Browser workflows have not been automatically verified.");
       return { awaitingApproval: true };
     }
   } else if (dep.status === "awaiting_approval" || dep.status === "approved") {
@@ -180,7 +180,7 @@ async function runDeploy(job: JobRow) {
   // Leave the previous production deployment live if the new revision fails.
   const candidateUrl = dep.provider === "kikoa" ? `${origin}/s/d-${dep.id}/` : url;
   const v = await verifyUrl(candidateUrl);
-  await deployLog(dep.id, `Verification: HTTP ${v.status}`);
+  await deployLog(dep.id, `URL reachability: HTTP ${v.status}. This does not verify application workflows.`);
   if (!v.ok) {
     if (dep.provider === "kikoa") await asSystem((tx) => tx.update(deployments).set({ status: "failed" }).where(eq(deployments.id, dep.id)));
     return fail(`Deployed URL did not respond successfully (HTTP ${v.status}).`);

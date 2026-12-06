@@ -120,13 +120,13 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
     const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[\\s\\S]*?\\son\\s+(?:public\\.)?"?${t}"?`, "i").test(sqlAll));
     const issues = [...noRls.map((t) => `${t}: RLS not enabled`), ...noPolicy.map((t) => `${t}: no access policy`)];
-    checks.push({ id: "sql_rls", name: "Database migrations enforce Row Level Security", critical: true,
+    checks.push({ id: "sql_rls", name: "SQL contains RLS declarations and access policies", critical: true,
       status: !migrations.length ? "failed" : issues.length ? "failed" : "passed",
       detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });
   }
 
   checks.push({ id: "browser_e2e", name: "Browser workflow tests", critical: false, status: "skipped",
-    detail: "Automated browser tests need a remote sandbox runner. Use the live preview to walk through key flows." });
+    detail: "Browser workflows were not tested in this run. Check sign-in, saved data and user permissions in a browser." });
   return checks;
 }
 
@@ -139,8 +139,9 @@ function normalizePage(p: string) {
 
 export function summarize(checks: Check[]) {
   const failedCritical = checks.filter((c) => c.status === "failed" && c.critical);
-  const failed = checks.filter((c) => c.status === "failed");
-  const status = failedCritical.length ? "failed" : failed.length || checks.some((c) => c.status === "warning") ? "partial" : "passed";
+  const status = failedCritical.length ? "failed" : checks.some((c) => c.status !== "passed") ? "partial" : "passed";
   const passed = checks.filter((c) => c.status === "passed").length;
-  return { status, failedCritical, summary: `${passed}/${checks.filter((c) => c.status !== "skipped").length} checks passed${failedCritical.length ? `, ${failedCritical.length} critical failing` : ""}.` };
+  const skipped = checks.filter((c) => c.status === "skipped").length;
+  const browserSkipped = checks.some(c => c.id === "browser_e2e" && c.status === "skipped");
+  return { status, failedCritical, summary: `${passed}/${checks.length - skipped} checks run passed${failedCritical.length ? `, ${failedCritical.length} critical failing` : ""}.${browserSkipped ? " Browser workflows not tested." : skipped ? ` ${skipped} skipped.` : ""}` };
 }
