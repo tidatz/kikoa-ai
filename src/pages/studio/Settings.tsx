@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router";
 import { updateUser } from "@netlify/identity";
 import { Button, Card, Input, Label, Modal, Notice, SectionTitle, Select, StatusBadge, Tabs, useApi, useToast } from "../../components/ui";
 import { api, fmtDate } from "../../lib/api";
@@ -13,7 +14,15 @@ const PROVIDERS = [
 ];
 
 export default function Settings() {
-  const [tab, setTab] = useState<"account" | "integrations" | "team">("account");
+  const [params, setParams] = useSearchParams();
+  const requested = params.get("tab");
+  const tab = requested === "integrations" || requested === "team" ? requested : "account";
+  const setTab = (value: "account" | "integrations" | "team") => setParams((current) => {
+    const next = new URLSearchParams(current);
+    if (value === "account") next.delete("tab");
+    else next.set("tab", value);
+    return next;
+  });
   return (
     <div className="fade-in max-w-4xl">
       <SectionTitle title="Settings" />

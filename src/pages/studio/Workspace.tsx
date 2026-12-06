@@ -2,11 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
-  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, MessageSquare, PanelsTopLeft, ListChecks,
+  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, MessageSquare, PanelsTopLeft, ListChecks, Paperclip, X,
 } from "lucide-react";
 import { api, ago, fmtDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
+import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT, BUILDER_UPLOAD_ACCEPT, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_IMAGE_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_PDF_LIMIT } from "../../lib/attachment-limits";
+
 import { Badge, Button, Card, Input, Label, Logo, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
+
+type ChatAttachment = {key: string; name: string; size: number; kind: "image"|"text"|"pdf"};
 
 type Job = { id: string; kind: string; status: string; stage: string | null; progress: number; error: string | null; events: any[]; tasks: any[] };
 
@@ -60,7 +64,7 @@ export default function Workspace() {
 
   const left = <LeftPanel data={data} onOpen={setOpenFile} />;
   const center = (
-    <CenterPanel data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
+    <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
       onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
   );
   const right = <PreviewPanel projectId={project.id} hasFiles={hasFiles} reloadKey={previewKey} onRefresh={() => setPreviewKey((k) => k + 1)} />;
@@ -161,17 +165,58 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const { project, spec } = data;
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
+  const submitLock = useRef(false);
+  const requestKey = useRef<{body: string; key: string} | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   useEffect(() => { endRef.current?.scrollIntoView({ block: "end" }); }, [messages.length, job?.events?.length]);
   const hasFiles = data.files.length > 0;
   const lastJob = data.jobs[0];
   const showPlan = spec?.architecture && ["plan_ready"].includes(project.status) || (spec?.architecture && !hasFiles && !busy);
 
+  const upload = async (incoming: FileList | null) => {
+    if (!incoming?.length || uploading || sending || busy) return;
+    setUploading(true);
+    setUploadError("");
+    const next = [...attachments];
+    const errors: string[] = [];
+    try {
+      for (const file of Array.from(incoming)) {
+        if (next.length >= BUILDER_REFERENCE_LIMIT) { errors.push("Attach at most six files per message."); break; }
+        const image = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+        const pdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+        if (file.size > (image ? BUILDER_IMAGE_BYTE_LIMIT : BUILDER_DOCUMENT_BYTE_LIMIT)) { errors.push(`${file.name}: ${image ? "image limit is 3 MB" : "document limit is 1 MB"}.`); continue; }
+        if (image && next.filter(r => r.kind === "image").length >= BUILDER_IMAGE_LIMIT) { errors.push("Attach at most two images per message."); continue; }
+        if (pdf && next.filter(r => r.kind === "pdf").length >= BUILDER_PDF_LIMIT) { errors.push("Attach at most one PDF per message."); continue; }
+        if ((image || pdf) && next.filter(r => r.kind !== "text").reduce((sum, r) => sum + r.size, file.size) > BUILDER_MEDIA_BYTE_LIMIT) { errors.push("Images and PDF together must be 4 MB or less."); continue; }
+        try { next.push(await api.upload(file) as ChatAttachment); setAttachments([...next]); }
+        catch (err) { errors.push(`${file.name}: ${(err as Error).message}`); }
+      }
+    } finally { setUploadError([...new Set(errors)].join(" ")); setUploading(false); if (picker.current) picker.current.value = ""; }
+  };
+
   const send = async (e: FormEvent) => {
-    e.preventDefault(); if (!text.trim()) return;
+    e.preventDefault();
+    const content = text.trim();
+    if (submitLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
+    const payload = { content, references: attachments.map(({ key }) => ({ key })) };
+    const body = JSON.stringify(payload);
+    if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
+    submitLock.current = true;
     setSending(true);
-    try { await api.post(`/projects/${project.id}/messages`, { content: text.trim() }, { idempotent: true }); setText(""); onChanged(); }
-    catch (err) { toast("bad", (err as Error).message); } finally { setSending(false); }
+    try {
+      await api.post(`/projects/${project.id}/messages`, payload, { idempotent: requestKey.current.key });
+      requestKey.current = null;
+      setText("");
+      setAttachments([]);
+      setUploadError("");
+      onChanged();
+    }
+    catch (err) { toast("bad", (err as Error).message); }
+    finally { submitLock.current = false; setSending(false); }
   };
 
   return (
@@ -199,12 +244,22 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
       </div>
       {hasFiles && canWrite && (
         <form onSubmit={send} className="shrink-0 border-t border-line p-3 bg-navy-950/40">
+          <input ref={picker} type="file" multiple hidden accept={BUILDER_UPLOAD_ACCEPT} onChange={e=>void upload(e.target.files)} />
+          {attachments.length > 0 && <ul className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached references">
+            {attachments.map(ref=><li key={ref.key} className="flex min-w-0 max-w-full items-center gap-1.5 rounded bg-navy-800 px-2 py-1 text-xs"><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden className="size-4" /></button></li>)}
+          </ul>}
+          {uploadError && <div className="mb-2" role="alert"><Notice tone="bad">{uploadError}</Notice></div>}
           <div className="flex gap-2 items-end">
-            <Textarea rows={2} className="min-h-0" placeholder={busy ? "Wait for the current task to finish…" : "Describe a change, e.g. “Add a WhatsApp button to the contact page”"} value={text} disabled={busy}
-              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send(e as any); }} maxLength={4000} />
-            <Button type="submit" loading={sending} disabled={busy || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request"><Send className="size-4" /></Button>
+            <Button type="button" variant="outline" loading={uploading} disabled={busy || sending || attachments.length >= BUILDER_REFERENCE_LIMIT} aria-label="Attach files to change request" title="Attach files" className="px-3" onClick={()=>picker.current?.click()}><Paperclip className="size-4" /></Button>
+            <Textarea rows={3} className="min-h-0" aria-label="Describe a change" placeholder={busy ? "Wait for the current task to finish…" : "Describe what to change. Attach references if needed."} value={text} disabled={busy || sending}
+              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(e as any); }} maxLength={BUILDER_PROMPT_LIMIT} />
+            <Button type="submit" loading={sending} disabled={busy || uploading || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request"><Send className="size-4" /></Button>
           </div>
-          <p className="text-[11px] text-subtle mt-1.5">Each change costs {pricing?.modify ?? 1} coin · only the relevant files are edited · refunded if checks fail</p>
+          <div className="mt-1.5 flex flex-wrap justify-between gap-1 text-[11px] text-subtle">
+            <p>{pricing?.modify ?? 1} AI Coin per change · refunded if checks fail</p>
+            <p>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</p>
+          </div>
+          <p className="mt-1 text-[11px] text-muted">Up to 6 references, including 2 images and 1 PDF. Images and PDF: 4 MB total.</p>
         </form>
       )}
     </div>
@@ -217,7 +272,7 @@ function RePlan({ project, spec, pricing, onChanged, toast }: any) {
   return (
     <Card className="p-4 space-y-3">
       <p className="text-sm font-medium">Planning did not complete. Adjust the description and try again.</p>
-      <Textarea rows={5} value={idea} onChange={(e) => setIdea(e.target.value)} />
+      <Textarea rows={5} maxLength={BUILDER_PROMPT_LIMIT} value={idea} onChange={(e) => setIdea(e.target.value)} />
       <Button size="sm" loading={busy} onClick={async () => { setBusy(true); try { await api.post(`/projects/${project.id}/plan`, { idea }, { idempotent: true }); onChanged(); } catch (e) { toast("bad", (e as Error).message); } finally { setBusy(false); } }}>
         Generate plan again ({pricing?.plan ?? 1} coin)</Button>
     </Card>

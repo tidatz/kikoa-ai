@@ -7,6 +7,7 @@ import { asSystem } from "../db.ts";
 import { getSetting, type ModelRoute, type RouteKey } from "../settings.ts";
 import { platformSecret } from "../infra/integrations.ts";
 import { sha256 } from "../crypto.ts";
+import { anthropicReferenceParts, geminiReferenceParts, openAiReferenceParts, type AiMedia } from "./attachment-parts.ts";
 
 /**
  * Provider-independent AI gateway. Callers ask for a *route* (requirements, codegen, ...);
@@ -17,9 +18,8 @@ let anthropic: Anthropic | null = null;
 let openai: OpenAI | null = null;
 let gemini: GoogleGenAI | null = null;
 
-export interface AiCall {
+export interface AiCall extends AiMedia {
   route: RouteKey; agentRole: string; system: string; prompt: string;
-  images?: { mediaType: string; base64: string }[];
   ctx: { jobId?: string; projectId?: string; userId?: string; chargeable?: boolean };
   cacheable?: boolean;
 }
@@ -31,7 +31,7 @@ async function invoke(route: ModelRoute, call: AiCall, timeoutMs: number): Promi
   if (route.provider === "anthropic") {
     anthropic ??= new Anthropic();
     const content: any[] = [
-      ...(call.images ?? []).map((i) => ({ type: "image", source: { type: "base64", media_type: i.mediaType, data: i.base64 } })),
+      ...anthropicReferenceParts(call),
       { type: "text", text: call.prompt },
     ];
     const stream = anthropic.messages.stream({
@@ -50,16 +50,18 @@ async function invoke(route: ModelRoute, call: AiCall, timeoutMs: number): Promi
       if (!s) throw new Error("OpenRouter is selected in model routing but no OpenRouter key is configured.");
       client = new OpenAI({ apiKey: s.secret.apiKey, baseURL: "https://openrouter.ai/api/v1" });
     } else client = openai ??= new OpenAI();
+    const parts = openAiReferenceParts(call);
     const res = await client.chat.completions.create({
       model: route.model, max_completion_tokens: route.maxOutputTokens,
-      messages: [{ role: "system", content: call.system }, { role: "user", content: call.prompt }],
+      messages: [{ role: "system", content: call.system }, { role: "user", content: parts.length ? [{ type: "text", text: call.prompt }, ...parts] : call.prompt }],
     }, { signal });
     if (res.choices[0]?.finish_reason === "length") throw new Error("Model output hit the token limit before finishing.");
     return { text: res.choices[0]?.message?.content ?? "", inputTokens: res.usage?.prompt_tokens ?? 0, outputTokens: res.usage?.completion_tokens ?? 0, model: route.model, provider: route.provider };
   }
   gemini ??= new GoogleGenAI({});
+  const parts = geminiReferenceParts(call);
   const res = await gemini.models.generateContent({
-    model: route.model, contents: call.prompt,
+    model: route.model, contents: parts.length ? [{ role: "user", parts: [{ text: call.prompt }, ...parts] }] : call.prompt,
     config: { systemInstruction: call.system, maxOutputTokens: route.maxOutputTokens, abortSignal: signal },
   });
   return { text: res.text ?? "", inputTokens: res.usageMetadata?.promptTokenCount ?? 0, outputTokens: res.usageMetadata?.candidatesTokenCount ?? 0, model: route.model, provider: "gemini" };
@@ -70,9 +72,9 @@ export async function runAi(call: AiCall): Promise<AiResult> {
   const limits = await getSetting("ai.limits");
   const costs = await getSetting("ai.costs");
   const route = routing[call.route];
-  const cacheKey = sha256(JSON.stringify([route.provider, route.model, call.system, call.prompt, (call.images ?? []).map((i) => sha256(i.base64))]));
-  const cache = getStore("kikoa-ai-cache");
-  if (call.cacheable !== false) {
+  const cacheKey = sha256(JSON.stringify([route.provider, route.model, call.system, call.prompt, []]));
+  const cache = call.cacheable !== false && !call.images?.length && !call.documents?.length ? getStore("kikoa-ai-cache") : null;
+  if (cache) {
     const hit = await cache.get(cacheKey, { type: "json" }).catch(() => null) as any;
     if (hit?.text) {
       await record(call, route, { ...hit, inputTokens: 0, outputTokens: 0 }, 0, true, null, costs);
@@ -83,7 +85,7 @@ export async function runAi(call: AiCall): Promise<AiResult> {
   try {
     const out = await invoke(route, call, limits.providerTimeoutMs);
     await record(call, route, out, Date.now() - started, false, null, costs);
-    if (call.cacheable !== false) await cache.setJSON(cacheKey, { text: out.text, model: out.model, provider: out.provider }).catch(() => {});
+    if (cache) await cache.setJSON(cacheKey, { text: out.text, model: out.model, provider: out.provider }).catch(() => {});
     return { ...out, cacheHit: false };
   } catch (e) {
     await record(call, route, { inputTokens: 0, outputTokens: 0, model: route.model, provider: route.provider }, Date.now() - started, false, (e as Error).message, costs);
