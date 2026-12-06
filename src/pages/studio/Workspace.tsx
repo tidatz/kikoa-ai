@@ -600,7 +600,7 @@ function DeploysTab({ projectId, toast, onChanged }: any) {
           <button className="text-muted hover:text-white" onClick={() => setOpen(open === d.id ? null : d.id)}>Logs</button></div>
       </div>
       {d.status === "awaiting_approval" && (
-        <div className="mt-2 flex flex-wrap items-center gap-2"><span className="text-warn">Checks passed. Approve to publish to production.</span>
+        <div className="mt-2 flex flex-wrap items-center gap-2"><span className="text-warn">Ready for your approval. Verify your key workflows in Preview before publishing.</span>
           <Button size="sm" onClick={() => decide(d, "approve")}>Approve & publish</Button><Button size="sm" variant="ghost" onClick={() => decide(d, "reject")}>Reject</Button></div>
       )}
       {d.status === "superseded" && d.verifiedAt && d.environment === "production" && d.provider !== "vercel" && (

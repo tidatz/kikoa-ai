@@ -155,7 +155,7 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   });
   const { ops, summary } = parseOps(res.text);
   if (!ops.length) throw new Error("The engineer returned no file changes.");
-  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }));
+  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }, { requireAll: true }));
   for (const r of results) await addEvent(job.id, r.ok ? "file" : "file_error", `${r.op} ${r.path}${r.ok ? "" : ` — ${r.error}`}`, { path: r.path, op: r.op });
   return { results, summary };
 }
@@ -233,7 +233,7 @@ export async function runBuild(job: JobRow) {
   const ok = !qa.failedCritical.length && failedTasks === 0;
   await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : `${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""}`);
   await assistantSay(project.id, ok
-    ? `Build complete and checks passed (${qa.summary}). Checkpoint #${version.number} saved. Open the preview, request changes, or publish.`
+    ? `Build saved as checkpoint #${version.number}. ${qa.summary} Open the preview to verify your main workflows before publishing.`
     : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Your coins for this build were refunded. Describe what to fix, or press Resume to retry.`, job.id);
   return { ok, versionId: version.id, tests: qa.summary, error: ok ? undefined : qa.summary };
 }
