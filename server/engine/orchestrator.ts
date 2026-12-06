@@ -72,11 +72,21 @@ export async function runPlan(job: JobRow) {
   // Older specs may already contain image payloads; newly uploaded media stays in private Blob storage.
   const images = media.images.length ? media.images : (brief.images ?? []).slice(0, 2);
   const usesReferences = Boolean(refText || images.length || media.documents.length);
-  const analysis = await runAi({
-    route: "requirements", agentRole: "product_analyst", system: ANALYST_SYSTEM + REFERENCE_BOUNDARY, ctx: ctx(job),
-    images, documents: media.documents, cacheable: !usesReferences,
-    prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\nSelected starter: ${brief.entryTemplate || "none"}\n\n${refText}`,
+  const analysisPrompt = `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\nSelected starter: ${brief.entryTemplate || "none"}\n\n${refText}`;
+  const analyse = (compact: boolean) => runAi({
+    route: "requirements", agentRole: "product_analyst", ctx: ctx(job),
+    system: ANALYST_SYSTEM + REFERENCE_BOUNDARY
+      + "\nReturn compact JSON only: no restating the brief, combine repeated requirements, keep copy explicitly supplied by the customer verbatim, and use one short sentence per feature. Group nonessential requests as later-phase features."
+      + (compact ? "\nKeep the entire object under 750 words. Preserve the first usable scope and any essential user-provided text. Use empty arrays when a section is not applicable." : ""),
+    images, documents: media.documents, cacheable: !usesReferences, prompt: analysisPrompt,
   });
+  let analysis;
+  try { analysis = await analyse(false); }
+  catch (err) {
+    if (!/output hit the token limit/i.test((err as Error).message ?? "")) throw err;
+    await addEvent(job.id, "info", "The initial requirements were too long. Retrying with a shorter plan.");
+    analysis = await analyse(true);
+  }
   const requirements = parseJson(analysis.text);
   await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
   await asSystem((tx) => tx.update(projectSpecs).set({ requirements }).where(eq(projectSpecs.id, spec.id)));
@@ -85,11 +95,24 @@ export async function runPlan(job: JobRow) {
   const limits = await getSetting("ai.limits");
   const profiles = availableProfiles(await connectedProviders(job.userId))
     .map((p) => ({ id: p.id, name: p.name, summary: p.summary, usable: p.usable }));
-  const arch = await runAi({
+  const archPrompt = `Technology profiles:\n${JSON.stringify(profiles)}\n\nRequirements:\n${JSON.stringify(requirements)}`;
+  const archSystem = ARCHITECT_SYSTEM.replace("{MAX_TASKS}", String(limits.maxTasksPerBuild)) + REFERENCE_BOUNDARY
+    + "\nReturn compact, complete JSON. Use short clauses, no repeated requirements or prose, and one line per field when possible."
+    + " For broad projects, prioritize the first usable build and mention later phases briefly in the rationale.";
+  const planArchitecture = (compact: boolean) => runAi({
     route: "architecture", agentRole: "solution_architect", ctx: ctx(job), cacheable: !usesReferences,
-    system: ARCHITECT_SYSTEM.replace("{MAX_TASKS}", String(limits.maxTasksPerBuild)),
-    prompt: `Technology profiles:\n${JSON.stringify(profiles)}\n\nRequirements:\n${JSON.stringify(requirements)}`,
+    system: archSystem + (compact
+      ? "\nThe previous response was too long. Keep the entire response under 900 words, use empty arrays for irrelevant sections, and make each task description one short sentence."
+      : ""),
+    prompt: archPrompt,
   });
+  let arch;
+  try { arch = await planArchitecture(false); }
+  catch (err) {
+    if (!/output hit the token limit/i.test((err as Error).message ?? "")) throw err;
+    await addEvent(job.id, "info", "The initial architecture response was too long. Retrying with a shorter, phased plan.");
+    arch = await planArchitecture(true);
+  }
   const architecture = parseJson(arch.text);
   const chosen = profiles.find((p) => p.id === architecture.techProfile && p.usable);
   if (!chosen) {
