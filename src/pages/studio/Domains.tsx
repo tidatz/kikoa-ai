@@ -1,14 +1,18 @@
 import { useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { Globe, Trash2, Star, RefreshCw, Cloud, Copy } from "lucide-react";
 import { Button, Card, Empty, ErrorNote, Input, Label, Modal, Notice, SectionTitle, Select, Spinner, StatusBadge, useApi, useToast } from "../../components/ui";
 import { api, fmtDate } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
 
 export default function Domains() {
   const { data, loading, error, reload } = useApi<any[]>("/domains");
   const { data: projects } = useApi<any[]>("/projects");
   const { data: caps } = useApi<any>("/capabilities");
-  const [host, setHost] = useState(""); const [pid, setPid] = useState("");
+  const [params] = useSearchParams();
+  const { me } = useAuth();
+  const eligible = !!me && me.plan?.priceTzs > 0 && me.features.includes("custom_domains");
+  const [host, setHost] = useState(""); const [pid, setPid] = useState(() => params.get("project") ?? "");
   const [busy, setBusy] = useState<string | null>(null);
   const [plan, setPlan] = useState<any>(null);
   const toast = useToast();
@@ -17,13 +21,14 @@ export default function Domains() {
 
   return (
     <div className="fade-in">
-      <SectionTitle title="Domains" desc="Connect a domain you own to a published project. A domain is marked connected only after DNS, ownership and HTTPS all verify." />
-      <Notice>KIKOA is not a domain registrar and does not sell domains. Buy one from any registrar (for .tz domains, a tzNIC-accredited registrar), then connect it here.</Notice>
+      <SectionTitle title="Domains" desc="Connect a domain you already own to a project published on KIKOA Hosting. We check DNS ownership and confirm HTTPS serves that exact project." />
+      <Notice>KIKOA does not sell or register domains. Buy your domain from a registrar (use a tzNIC-accredited registrar for .tz), then follow the DNS instructions here. Keep using your included KIKOA link while DNS and HTTPS are pending.</Notice>
+      {me && !eligible && <div className="mt-3"><Notice tone="info">Custom domains require an eligible paid package. <Link className="text-cyan underline" to="/app/billing">View packages</Link></Notice></div>}
       <Card className="p-5 mt-4">
-        <form className="grid sm:grid-cols-[1fr_1fr_auto] gap-3 items-end" onSubmit={async (e) => { e.preventDefault(); if (await act("add", () => api.post("/domains", { hostname: host, projectId: pid }))) { setHost(""); toast("ok", "Domain added. Add the DNS records shown below."); } }}>
+        <form className="grid sm:grid-cols-[1fr_1fr_auto] gap-3 items-end" onSubmit={async (e) => { e.preventDefault(); if (!eligible) return; if (await act("add", () => api.post("/domains", { hostname: host, projectId: pid }))) { setHost(""); toast("ok", "Domain added. Add the DNS records shown below."); } }}>
           <label><Label hint="apex or subdomain">Domain</Label><Input required placeholder="www.example.co.tz" value={host} onChange={(e) => setHost(e.target.value)} /></label>
           <label><Label>Project</Label><Select required value={pid} onChange={(e) => setPid(e.target.value)}><option value="">Select project</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</Select></label>
-          <Button type="submit" loading={busy === "add"}>Connect domain</Button>
+          <Button type="submit" loading={busy === "add"} disabled={!eligible}>Connect domain</Button>
         </form>
       </Card>
       <ErrorNote error={error} />
@@ -41,9 +46,9 @@ export default function Domains() {
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusBadge status={d.status} /><span className="text-[12px] text-muted">SSL: {d.sslStatus}</span>
-                    <Button size="sm" variant="outline" loading={busy === `c${d.id}`} onClick={() => act(`c${d.id}`, () => api.post(`/domains/${d.id}/check`))}><RefreshCw className="size-3.5" />Verify</Button>
-                    {cfConnected && <Button size="sm" variant="outline" loading={busy === `p${d.id}`} onClick={async () => { const r = await act(`p${d.id}`, () => api.get(`/domains/${d.id}/cloudflare-plan`)); if (r) setPlan({ ...r, domain: d }); }}><Cloud className="size-3.5" />Cloudflare</Button>}
-                    {!d.isPrimary && <Button size="sm" variant="ghost" onClick={() => act(`s${d.id}`, () => api.post(`/domains/${d.id}/primary`))}>Make primary</Button>}
+                    <Button size="sm" variant="outline" disabled={!eligible} loading={busy === `c${d.id}`} onClick={() => act(`c${d.id}`, () => api.post(`/domains/${d.id}/check`))}><RefreshCw className="size-3.5" />Verify</Button>
+                    {cfConnected && eligible && <Button size="sm" variant="outline" loading={busy === `p${d.id}`} onClick={async () => { const r = await act(`p${d.id}`, () => api.get(`/domains/${d.id}/cloudflare-plan`)); if (r) setPlan({ ...r, domain: d }); }}><Cloud className="size-3.5" />Cloudflare</Button>}
+                    {eligible && !d.isPrimary && d.status === "connected" && <Button size="sm" variant="ghost" onClick={() => act(`s${d.id}`, () => api.post(`/domains/${d.id}/primary`))}>Make primary</Button>}
                     <Button size="sm" variant="ghost" aria-label="Remove domain" onClick={() => confirm(`Remove ${d.hostname} from KIKOA?`) && act(`r${d.id}`, () => api.del(`/domains/${d.id}`))}><Trash2 className="size-3.5" /></Button>
                   </div>
                 </div>

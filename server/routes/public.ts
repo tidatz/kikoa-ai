@@ -1,3 +1,4 @@
+import { projectDbModule } from "../infra/project-db-config.ts";
 import { Hono } from "hono";
 import { and, desc, eq, sql, lt, inArray } from "drizzle-orm";
 import { subscriptionPlans, projects, deployments, projectVersions, domains, payments, approvals } from "../../db/schema.ts";
@@ -6,7 +7,8 @@ import { ok } from "../http.ts";
 import { verifySignature } from "../crypto.ts";
 import { filesMap } from "../engine/files.ts";
 import { RESERVED_CONFIG, TECH_PROFILES } from "../engine/registry.ts";
-import { isPlanConfigured } from "../billing/entitlements.ts";
+import { entitlements, hasFeature, isPlanConfigured } from "../billing/entitlements.ts";
+import { configuredPublishBase, HOST_KIND_HEADER, HOST_PROJECT_HEADER, isHostOrChild, isProviderHostname, normalHostname, publishedSlugForHost, type HostedKind } from "../infra/hosted-domains.ts";
 import { recoverJobs } from "../jobs.ts";
 import { confirmPaymentWithProvider, processSubscriptionLifecycle } from "../billing/subscriptions.ts";
 import { getSetting } from "../settings.ts";
@@ -70,6 +72,9 @@ const SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals
 
 function serve(files: Record<string, string>, subpath: string, opts: { sandboxed: boolean; cache: string; frameAncestors?: string }) {
   let path = decodeURIComponent(subpath).replace(/^\/+/, "");
+  // Older generated projects were instructed to import this extension.
+  // Always serve the generated, environment-scoped JavaScript instead.
+  if (path === "kikoa.config.ts") path = RESERVED_CONFIG;
   const candidates = path === "" || path.endsWith("/") ? [`${path}index.html`] : [path, `${path}.html`, `${path}/index.html`];
   let found = candidates.find((p) => p in files);
   let status = 200;
@@ -78,6 +83,8 @@ function serve(files: Record<string, string>, subpath: string, opts: { sandboxed
   if (opts.sandboxed) headers["content-security-policy"] = `${SANDBOX_CSP}${opts.frameAncestors ? `; frame-ancestors ${opts.frameAncestors}` : ""}`;
   if (!found) return new Response("Not found", { status: 404, headers: { ...headers, "content-type": "text/plain" } });
   const ext = found.split(".").pop()!.toLowerCase();
+  // A sandbox has an opaque origin; its own ES modules must load without credentials.
+  if (opts.sandboxed && status === 200 && ext !== "html") headers["access-control-allow-origin"] = "*";
   let content = files[found];
   if (ext === "html" && opts.sandboxed) content = content.replace(/<head([^>]*)>/i, (m) => `${m}${STORAGE_SHIM}`);
   return new Response(content, { status, headers: { ...headers, "content-type": TYPES[ext] ?? "application/octet-stream" } });
@@ -92,21 +99,14 @@ async function cached(key: string, load: () => Promise<Record<string, string> | 
   return files;
 }
 
-async function configFor(projectId: string, env: string) {
-  const r: any = await asSystem((tx) => tx.execute(sql`select api_url, anon_key, environment from databases where project_id = ${projectId} and status = 'active'`));
-  const list = r.rows ?? r;
-  const db = list.find((d: any) => d.environment === env) ?? list.find((d: any) => d.environment === "development");
-  return `export const SUPABASE_URL = ${JSON.stringify(db?.api_url ?? null)};\nexport const SUPABASE_ANON_KEY = ${JSON.stringify(db?.anon_key ?? null)};\n`;
-}
-
 async function liveFiles(projectId: string, deploymentId?: string) {
   const [d] = await asSystem((tx) => deploymentId
     ? tx.select().from(deployments).where(and(eq(deployments.id, deploymentId), eq(deployments.provider, "kikoa"), inArray(deployments.status, ["live", "verifying"])))
-    : tx.select().from(deployments).where(and(eq(deployments.projectId, projectId), eq(deployments.provider, "kikoa"), eq(deployments.environment, "production"), inArray(deployments.status, ["live", "verifying"]))).orderBy(desc(deployments.createdAt)).limit(1));
+    : tx.select().from(deployments).where(and(eq(deployments.projectId, projectId), eq(deployments.provider, "kikoa"), eq(deployments.environment, "production"), eq(deployments.status, "live"))).orderBy(desc(deployments.createdAt)).limit(1));
   if (!d) return null;
   const [v] = await asSystem((tx) => tx.select().from(projectVersions).where(eq(projectVersions.id, d.versionId)));
   if (!v) return null;
-  return { ...(v.files as Record<string, string>), [RESERVED_CONFIG]: await configFor(d.projectId, d.environment === "production" ? "production" : "development") };
+  return { ...(v.files as Record<string, string>), [RESERVED_CONFIG]: await projectDbModule(d.projectId, d.environment === "production" ? "production" : "development") };
 }
 
 publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
@@ -116,13 +116,21 @@ publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
     return new Response("Preview link expired. Reopen the preview from the KIKOA workspace.", { status: 403 });
   }
   const files = await asSystem((tx) => filesMap(tx, projectId));
-  files[RESERVED_CONFIG] = await configFor(projectId, "development");
+  files[RESERVED_CONFIG] = await projectDbModule(projectId, "development");
   const prefix = `/preview/${projectId}/${token}/`;
   return serve(files, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", frameAncestors: "'self'" });
 });
 publicRoutes.get("/preview/:projectId/:token", (c) => c.redirect(`${new URL(c.req.url).pathname}/`, 301));
 
 publicRoutes.get("/s/:key/*", async (c) => {
+  const host = new URL(c.req.url).hostname.toLowerCase();
+  const wildcard = configuredPublishBase(process.env.KIKOA_PUBLISH_BASE_DOMAIN, process.env.KIKOA_PUBLISH_WILDCARD_VERIFIED);
+  if (isHostOrChild(host, wildcard)) return c.notFound();
+  if (!isProviderHostname(host)) {
+    const [attached] = await asSystem(tx => tx.select({ id: domains.id }).from(domains)
+      .where(and(eq(domains.hostname, host), eq(domains.status, "connected"))).limit(1));
+    if (attached) return c.notFound();
+  }
   const key = c.req.param("key");
   let files: Record<string, string> | null = null;
   if (key.startsWith("d-")) files = await cached(`dep:${key}`, () => liveFiles("", key.slice(2)));
@@ -135,15 +143,53 @@ publicRoutes.get("/s/:key/*", async (c) => {
 });
 publicRoutes.get("/s/:key", (c) => c.redirect(`/s/${c.req.param("key")}/`, 301));
 
-/** Custom domains: the edge function rewrites requests for connected hostnames here. */
+/** Custom domains and confirmed wildcard hostnames. The edge routes here without user credentials. */
 publicRoutes.get("/_hosted/:host/*", async (c) => {
-  const host = c.req.param("host").toLowerCase();
-  const [d] = await asSystem((tx) => tx.select().from(domains).where(eq(domains.hostname, host)));
-  if (!d) return new Response("Unknown host", { status: 404, headers: { "x-kikoa-host": "unknown" } });
-  const files = await cached(`host:${host}`, async () => {
-    if (!d.projectId || !d.ownershipVerifiedAt || !d.hostingAttachedAt) return null;
-    return liveFiles(d.projectId);
+  const requestUrl = new URL(c.req.url);
+  const host = normalHostname(c.req.param("host"));
+  const error = (message: string, type?: "unknown" | "platform") => new Response(message, { status: 404, headers: {
+    "content-type": "text/plain; charset=utf-8", "cache-control": "no-store",
+    ...(type ? { [HOST_KIND_HEADER]: type } : {}),
+  } });
+  // Never serve another hostname's content under the console or an unrelated origin.
+  if (!host || host !== requestUrl.hostname || isProviderHostname(host)) return error("Unknown host", "unknown");
+  const own = (process.env.KIKOA_APP_HOSTS ?? "").split(",").map(normalHostname);
+  const hosting = await getSetting("platform.hosting");
+  if (own.includes(host) || (hosting.appHosts ?? []).some((name) => normalHostname(name) === host) ||
+    (process.env.URL && requestUrl.origin === new URL(process.env.URL).origin)) return error("Platform host", "platform");
+
+  let kind: HostedKind;
+  let projectId: string | null;
+  const namespace = normalHostname(process.env.KIKOA_PUBLISH_BASE_DOMAIN);
+  if (isHostOrChild(host, namespace)) {
+    const base = configuredPublishBase(process.env.KIKOA_PUBLISH_BASE_DOMAIN, process.env.KIKOA_PUBLISH_WILDCARD_VERIFIED);
+    const slug = publishedSlugForHost(host, base);
+    if (!slug) return error("This site is not published.");
+    const [project] = await asSystem((tx) => tx.select({ id: projects.id }).from(projects).where(eq(projects.slug, slug)));
+    kind = "wildcard";
+    projectId = project?.id ?? null;
+  } else {
+    const domain = await asSystem(async (tx) => {
+      const [d] = await tx.select().from(domains).where(eq(domains.hostname, host));
+      if (!d) return { known: false, projectId: null };
+      if (!d.projectId || !d.ownershipVerifiedAt || !d.dnsVerifiedAt || !d.hostingAttachedAt) return { known: true, projectId: null };
+      const ent = await entitlements(tx, d.ownerId);
+      return { known: true, projectId: ent.plan.priceTzs > 0 && hasFeature(ent, "custom_domains") ? d.projectId : null };
+    });
+    if (!domain.known) return error("Unknown host", "unknown");
+    kind = "custom";
+    projectId = domain.projectId;
+  }
+  if (!projectId) return error("Domain not connected to a published KIKOA site.");
+  // Read the current live version. Do not reuse a previous tenant's files or a stale verification marker.
+  const files = await liveFiles(projectId);
+  if (!files) return error("Domain not connected to a published KIKOA site.");
+  const result = serve(files, requestUrl.pathname.slice(`/_hosted/${host}/`.length), {
+    sandboxed: true, cache: "public, max-age=0, must-revalidate",
   });
-  if (!files) return new Response("Domain not connected to a published KIKOA site.", { status: 404, headers: { "content-type": "text/plain" } });
-  return serve(files, new URL(c.req.url).pathname.slice(`/_hosted/${host}/`.length), { sandboxed: false, cache: "public, max-age=0, must-revalidate" });
+  if (result.ok) {
+    result.headers.set(HOST_KIND_HEADER, kind);
+    result.headers.set(HOST_PROJECT_HEADER, projectId);
+  }
+  return result;
 });

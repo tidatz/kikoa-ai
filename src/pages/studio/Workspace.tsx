@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
-  ArrowLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
-  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, MessageSquare, PanelsTopLeft, ListChecks, Paperclip, X,
+  ArrowUpRight, ChevronLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
+  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, PanelsTopLeft, ListChecks, Paperclip, X,
 } from "lucide-react";
 import { api, ago, fmtDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT, BUILDER_UPLOAD_ACCEPT, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_IMAGE_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_PDF_LIMIT } from "../../lib/attachment-limits";
 
-import { Badge, Button, Card, Input, Label, Logo, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
+import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
+
+import "./Workspace.css";
 
 type ChatAttachment = {key: string; name: string; size: number; kind: "image"|"text"|"pdf"};
 
@@ -29,21 +31,67 @@ function useJobStream(jobId: string | null, onDone: () => void) {
 }
 
 const VIEWPORTS = { desktop: "100%", tablet: "820px", mobile: "390px" } as const;
+const WORKSPACE_TABS = [
+  ["chat", "Chat"], ["files", "Files"], ["preview", "Preview"], ["logs", "Logs"],
+] as const;
+type WorkspaceTab = (typeof WORKSPACE_TABS)[number][0];
+type PreviewInfo = { url: string; expiresAt: string; sandboxPreview?: { url?: string; expiresAt: string } | null };
+type PreviewState = { info: PreviewInfo | null; loading: boolean; error: string | null };
+
+function WorkspaceMark() {
+  return <span className="workspace-mark" aria-hidden="true"><img src="/kikoa/brand.webp" width={117} height={35} alt="" /></span>;
+}
+
+function useWorkspacePreview(projectId: string | undefined, hasFiles: boolean, revision: string) {
+  const [preview, setPreview] = useState<PreviewState>({ info: null, loading: false, error: null });
+  useEffect(() => {
+    let current = true;
+    if (!projectId || !hasFiles) {
+      setPreview({ info: null, loading: false, error: null });
+      return;
+    }
+    setPreview((p) => ({ ...p, loading: true, error: null }));
+    api.post<PreviewInfo>(`/projects/${projectId}/preview-url`)
+      .then((info) => { if (current) setPreview({ info, loading: false, error: null }); })
+      .catch((e) => { if (current) setPreview({ info: null, loading: false, error: (e as Error).message }); });
+    return () => { current = false; };
+  }, [projectId, hasFiles, revision]);
+  return preview;
+}
 
 export default function Workspace() {
   const { id } = useParams();
+  return <WorkspaceView key={id} id={id} />;
+}
+
+function WorkspaceView({ id }: { id?: string }) {
   const { me, refresh: refreshMe } = useAuth();
   const toast = useToast();
   const { data, loading, error, reload } = useApi<any>(`/projects/${id}`);
   const { data: messages, reload: reloadMsgs } = useApi<any[]>(`/projects/${id}/messages`);
   const { data: pricing } = useApi<any>("/estimate");
-  const [mobileTab, setMobileTab] = useState<"chat" | "files" | "preview" | "logs">("chat");
+  const [mobileTab, setMobileTab] = useState<WorkspaceTab>("chat");
   const [bottom, setBottom] = useState<"terminal" | "builds" | "tests" | "deploys" | "checkpoints">("tests");
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [previewKey, setPreviewKey] = useState(0);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const tabRef = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement>>>({});
+  const previewPanelRef = useRef<HTMLElement>(null);
   const activeJobId = data?.activeJob?.id ?? null;
+  const hasFiles = Boolean(data?.files?.length);
+  const revision = `${data?.versions?.[0]?.id ?? ""}-${previewKey}`;
+  const preview = useWorkspacePreview(data?.project?.id, hasFiles, revision);
+  const reloadPreview = () => setPreviewKey((k) => k + 1);
+  const showPreview = () => {
+    if (preview.error || (preview.info && new Date(preview.info.expiresAt).getTime() <= Date.now())) reloadPreview();
+    setMobileTab("preview");
+    requestAnimationFrame(() => {
+      if (tabRef.current.preview?.offsetParent) tabRef.current.preview.focus();
+      else previewPanelRef.current?.focus({ preventScroll: true });
+    });
+  };
   const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
   const job = useJobStream(activeJobId, onDone);
   const waitingForFirstBuild = data?.project.status === "plan_ready" && !activeJobId &&
@@ -54,62 +102,86 @@ export default function Workspace() {
     const deadline = setTimeout(() => clearInterval(timer), 20000);
     return () => { clearInterval(timer); clearTimeout(deadline); };
   }, [waitingForFirstBuild, reload, reloadMsgs]);
+  useEffect(() => {
+    const node = frameRef.current;
+    const viewport = window.visualViewport;
+    if (!node || !viewport) return;
+    const sync = () => {
+      if (viewport.scale === 1) node.style.setProperty("--workspace-visual-height", `${Math.round(viewport.height)}px`);
+      else node.style.removeProperty("--workspace-visual-height");
+    };
+    sync();
+    viewport.addEventListener("resize", sync);
+    return () => viewport.removeEventListener("resize", sync);
+  }, [data?.project?.id]);
 
   if (loading && !data) return <Spinner label="Opening workspace…" />;
-  if (error) return <div className="p-6"><Notice tone="bad">{error}</Notice><Link to="/app/projects" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;
+  if (error || !data) return <div className="p-6"><Notice tone="bad">{error ?? "This workspace could not be opened."}</Notice><Link to="/app/projects" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;
   const { project, spec, files, versions, latestTest, access } = data;
   const canWrite = access !== "read";
   const busy = !!activeJobId;
-  const hasFiles = files.length > 0;
+  const checkpoint = versions[0]?.number;
+  const statusLine = checkpoint != null ? `Checkpoint #${checkpoint}` : busy ? "Working…" : hasFiles ? "Files saved" : "No files yet";
+  const homePath = files.some((f: {path: string}) => f.path === "index.html");
+  const previewLabel = homePath ? "Homepage" : "Project preview";
 
-  const left = <LeftPanel data={data} onOpen={setOpenFile} />;
-  const center = (
-    <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
-      onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
-  );
-  const right = <PreviewPanel projectId={project.id} hasFiles={hasFiles} reloadKey={previewKey} onRefresh={() => setPreviewKey((k) => k + 1)} />;
-  const bottomPanel = <BottomPanel tab={bottom} setTab={setBottom} data={data} onChanged={reload} canWrite={canWrite} toast={toast} />;
+  function onTabKey(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let next = index;
+    if (e.key === "ArrowRight") next = (index + 1) % WORKSPACE_TABS.length;
+    else if (e.key === "ArrowLeft") next = (index + WORKSPACE_TABS.length - 1) % WORKSPACE_TABS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = WORKSPACE_TABS.length - 1;
+    else return;
+    e.preventDefault();
+    const key = WORKSPACE_TABS[next][0];
+    setMobileTab(key);
+    tabRef.current[key]?.focus();
+  }
 
   return (
-    <div className="h-screen flex flex-col bg-navy-900">
-      <header className="h-14 shrink-0 flex items-center gap-3 px-3 sm:px-4 border-b border-line bg-navy-950/60">
-        <Link to="/app/projects" aria-label="Back to projects" className="text-muted hover:text-white"><ArrowLeft className="size-5" /></Link>
-        <Link to="/app" className="hidden sm:block"><Logo size={24} word={false} /></Link>
-        <div className="min-w-0 flex-1 flex items-center gap-2">
-          <h1 className="font-semibold truncate text-[15px]">{project.name}</h1>
-          <StatusBadge status={project.status} />
-          <span className="hidden md:inline text-[12px] text-subtle">{busy ? "Working…" : versions[0] ? `Saved · checkpoint #${versions[0].number}` : hasFiles ? "Saved" : "No files yet"}</span>
+    <div className="kikoa-workspace" ref={frameRef}>
+      <header className="workspace-masthead">
+        <Link to="/app/projects" aria-label="Back to projects" className="workspace-back"><ChevronLeft size={23} aria-hidden="true" /></Link>
+        <Link to="/app" aria-label="KIKOA Studio" className="workspace-brand"><WorkspaceMark /></Link>
+        <div className="workspace-context">
+          <div><h1 title={project.name}>{project.name}</h1><p>{statusLine}</p></div>
+          <span className="workspace-desktop"><StatusBadge status={project.status} /></span>
         </div>
-        <span className="hidden sm:flex items-center gap-1 text-sm text-cyan"><Coins className="size-4" />{me?.balance}</span>
-        <Button size="sm" variant="ghost" onClick={() => setSettingsOpen(true)} aria-label="Project settings"><Settings2 className="size-4" /></Button>
-        <Button size="sm" variant="outline" disabled={!hasFiles} onClick={async () => { const r = await api.post(`/projects/${project.id}/preview-url`); window.open(r.url, "_blank", "noopener"); }}><Eye className="size-4" /><span className="hidden sm:inline">Preview</span></Button>
-        <Button size="sm" disabled={!hasFiles || !canWrite || busy} onClick={() => setPublishOpen(true)}><Rocket className="size-4" /><span className="hidden sm:inline">Publish</span></Button>
+        <div className="workspace-desktop workspace-actions">
+          {me && <Link className="workspace-balance" to="/app/billing" title="View AI Coins"><Coins size={16} aria-hidden="true" />{me.balance}</Link>}
+          <Button size="sm" variant="ghost" onClick={() => setSettingsOpen(true)} aria-label="Project settings"><Settings2 className="size-4" /></Button>
+          <Button size="sm" variant="outline" disabled={!hasFiles} onClick={showPreview}><Eye className="size-4" aria-hidden="true" />Preview</Button>
+        </div>
+        <button className="workspace-publish" type="button" disabled={!hasFiles || !canWrite || busy} onClick={() => setPublishOpen(true)}>Publish</button>
       </header>
 
-      {/* Desktop: three columns + bottom panel. Mobile: one panel at a time. */}
-      <div className="flex-1 min-h-0 hidden lg:grid lg:grid-cols-[240px_minmax(380px,1fr)_minmax(420px,1.1fr)]">
-        <div className="border-r border-line min-h-0 overflow-y-auto scroll-thin">{left}</div>
-        <div className="border-r border-line min-h-0 flex flex-col">{center}</div>
-        <div className="min-h-0 flex flex-col">
-          <div className="flex-1 min-h-0">{right}</div>
-          <div className="h-[38%] min-h-48 border-t border-line">{bottomPanel}</div>
-        </div>
-      </div>
-      <div className="flex-1 min-h-0 lg:hidden flex flex-col">
-        <div className="flex-1 min-h-0 flex flex-col">
-          {mobileTab === "chat" && center}
-          {mobileTab === "files" && <div className="overflow-y-auto">{left}</div>}
-          {mobileTab === "preview" && right}
-          {mobileTab === "logs" && bottomPanel}
-        </div>
-        <nav className="shrink-0 grid grid-cols-4 border-t border-line bg-navy-950" aria-label="Workspace panels">
-          {([["chat", MessageSquare, "Build"], ["files", PanelsTopLeft, "Files"], ["preview", Eye, "Preview"], ["logs", ListChecks, "Logs"]] as const).map(([k, Icon, l]) => (
-            <button key={k} onClick={() => setMobileTab(k)} className={cx("py-2.5 flex flex-col items-center gap-0.5 text-[11px]", mobileTab === k ? "text-cyan" : "text-muted")}><Icon className="size-5" />{l}</button>
-          ))}
-        </nav>
+      <div className="workspace-tabs" role="tablist" aria-label="Workspace panels">
+        {WORKSPACE_TABS.map(([key, label], index) => (
+          <button key={key} ref={(el) => { if (el) tabRef.current[key] = el; }} id={`workspace-tab-${key}`} role="tab" type="button"
+            tabIndex={mobileTab === key ? 0 : -1} aria-selected={mobileTab === key} aria-controls={`workspace-panel-${key}`}
+            onClick={() => key === "preview" ? showPreview() : setMobileTab(key)} onKeyDown={(e) => onTabKey(e, index)}>{label}</button>
+        ))}
       </div>
 
-      <FileEditor projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); setPreviewKey((k) => k + 1); }} />
+      <div className="workspace-grid" data-tab={mobileTab}>
+        <section className="workspace-files" id="workspace-panel-files" role="region" aria-label="Project files">
+          <div className="workspace-mobile-actions"><strong>Project files</strong><Button size="sm" variant="outline" aria-label="Project settings" onClick={() => setSettingsOpen(true)}><Settings2 className="size-4" aria-hidden="true" /> Settings</Button></div>
+          <LeftPanel data={data} onOpen={setOpenFile} />
+        </section>
+        <section className="workspace-chat" id="workspace-panel-chat" role="region" aria-label="Project chat">
+          <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
+            preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
+            onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
+        </section>
+        <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
+          <PreviewPanel key={project.id} hasFiles={hasFiles} preview={preview} revision={revision} onRefresh={reloadPreview} />
+        </section>
+        <section className="workspace-logs" id="workspace-panel-logs" role="region" aria-label="Project logs">
+          <BottomPanel tab={bottom} setTab={setBottom} data={data} onChanged={reload} canWrite={canWrite} toast={toast} />
+        </section>
+      </div>
+
+      <FileEditor projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); reloadPreview(); }} />
       <PublishModal open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
       <ProjectSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} project={project} spec={spec} access={access} onChanged={reload} />
     </div>
@@ -161,7 +233,7 @@ function LeftPanel({ data, onOpen }: { data: any; onOpen: (p: string) => void })
 
 /* ---------------------------------------------------------------- center */
 
-function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast }: any) {
+function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab }: any) {
   const { project, spec } = data;
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -171,10 +243,19 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const picker = useRef<HTMLInputElement>(null);
   const submitLock = useRef(false);
   const requestKey = useRef<{body: string; key: string} | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { endRef.current?.scrollIntoView({ block: "end" }); }, [messages.length, job?.events?.length]);
+  const transcript = useRef<HTMLDivElement>(null);
+  const stickBottom = useRef(true);
+  const titleId = "workspace-chat-message";
+  useEffect(() => {
+    if (stickBottom.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
+  }, [messages.length, job?.events?.length, visibleTab, preview?.url]);
   const hasFiles = data.files.length > 0;
   const lastJob = data.jobs[0];
+  const lastCheckpoint = data.versions[0]?.number;
+  const assistantPreview = [...messages].reverse().find((m: any) =>
+    m.role === "assistant" && data.jobs.some((j: any) => j.id === m.jobId && j.status === "succeeded" && ["build", "modify"].includes(j.kind)) &&
+    String(m.content ?? "").match(/\bCheckpoint\s+#(\d+)\s+saved\b/i)?.[1] === String(lastCheckpoint));
+  const canPreview = hasFiles && !busy && ["ready_for_review", "published"].includes(project.status);
   const showPlan = spec?.architecture && ["plan_ready"].includes(project.status) || (spec?.architecture && !hasFiles && !busy);
 
   const upload = async (incoming: FileList | null) => {
@@ -207,6 +288,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
     if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
     submitLock.current = true;
     setSending(true);
+    stickBottom.current = true;
     try {
       await api.post(`/projects/${project.id}/messages`, payload, { idempotent: requestKey.current.key });
       requestKey.current = null;
@@ -219,17 +301,26 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
     finally { submitLock.current = false; setSending(false); }
   };
 
+  const previewCard = () => <ProjectPreviewCard label={previewLabel} preview={preview} onOpen={onPreview} />;
   return (
-    <div className="flex flex-col h-full min-h-0">
-      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-4 space-y-4">
+    <div className="workspace-chat-layout">
+      <div className="workspace-transcript scroll-thin" role="log" aria-label="Project messages" ref={transcript} onScroll={(e) => {
+        const el = e.currentTarget;
+        stickBottom.current = el.scrollHeight - el.clientHeight - el.scrollTop < 90;
+      }}>
         {project.statusDetail && ["failed", "blocked"].includes(project.status) && <Notice tone="bad">{project.statusDetail}</Notice>}
         {messages.map((m: any) => (
-          <div key={m.id} className={cx("fade-in max-w-[92%] rounded-xl px-4 py-3 text-[14px] leading-relaxed whitespace-pre-wrap", m.role === "user" ? "ml-auto bg-blue/20 border border-blue/30" : "bg-navy-850 border border-line")}>
-            {m.role !== "user" && <p className="text-[11px] uppercase tracking-wider text-cyan mb-1">KIKOA</p>}
-            {m.content.replace(/\*\*/g, "")}
-            <p className="text-[11px] text-subtle mt-1.5">{ago(m.createdAt)}</p>
+          <div key={m.id} className={cx("workspace-turn", m.role === "user" ? "workspace-turn-user" : "workspace-turn-assistant")}>
+            {m.role !== "user" && <p className="workspace-speaker"><WorkspaceMark />{m.role === "assistant" ? "Kikoa" : "Workspace update"}</p>}
+            <div className="workspace-bubble">
+              <p>{String(m.content ?? "").replace(/\*\*/g, "")}</p>
+              {m.createdAt && <time className="workspace-message-time" dateTime={m.createdAt}>{ago(m.createdAt)}</time>}
+            </div>
+            {canPreview && m.id === assistantPreview?.id && previewCard()}
           </div>
         ))}
+        {canPreview && !assistantPreview && previewCard()}
+        {!messages.length && !hasFiles && !busy && !showPlan && <p className="workspace-chat-empty">Project messages and build updates will appear here.</p>}
         {showPlan && <PlanCard data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
         {(job || busy) && <Progress job={job} />}
         {!busy && lastJob?.status === "failed" && lastJob.kind === "build" && canWrite && (
@@ -240,28 +331,50 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
           </Card>
         )}
         {!busy && project.status === "failed" && !spec?.architecture && canWrite && <RePlan project={project} spec={spec} pricing={pricing} onChanged={onChanged} toast={toast} />}
-        <div ref={endRef} />
       </div>
       {hasFiles && canWrite && (
-        <form onSubmit={send} className="shrink-0 border-t border-line p-3 bg-navy-950/40">
+        <form onSubmit={send} className="workspace-composer">
+          <label className="workspace-compose-label" htmlFor={titleId}>Message Kikoa</label>
           <input ref={picker} type="file" multiple hidden accept={BUILDER_UPLOAD_ACCEPT} onChange={e=>void upload(e.target.files)} />
-          {attachments.length > 0 && <ul className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached references">
-            {attachments.map(ref=><li key={ref.key} className="flex min-w-0 max-w-full items-center gap-1.5 rounded bg-navy-800 px-2 py-1 text-xs"><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden className="size-4" /></button></li>)}
+          {attachments.length > 0 && <ul className="workspace-attachments" aria-label="Attached references">
+            {attachments.map(ref=><li key={ref.key}><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden="true" size={15} /></button></li>)}
           </ul>}
-          {uploadError && <div className="mb-2" role="alert"><Notice tone="bad">{uploadError}</Notice></div>}
-          <div className="flex gap-2 items-end">
-            <Button type="button" variant="outline" loading={uploading} disabled={busy || sending || attachments.length >= BUILDER_REFERENCE_LIMIT} aria-label="Attach files to change request" title="Attach files" className="px-3" onClick={()=>picker.current?.click()}><Paperclip className="size-4" /></Button>
-            <Textarea rows={3} className="min-h-0" aria-label="Describe a change" placeholder={busy ? "Wait for the current task to finish…" : "Describe what to change. Attach references if needed."} value={text} disabled={busy || sending}
-              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void send(e as any); }} maxLength={BUILDER_PROMPT_LIMIT} />
-            <Button type="submit" loading={sending} disabled={busy || uploading || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request"><Send className="size-4" /></Button>
+          {uploadError && <div className="workspace-upload-error" role="alert"><Notice tone="bad">{uploadError}</Notice></div>}
+          <div className="workspace-compose-box">
+            <textarea id={titleId} rows={2} aria-describedby="workspace-compose-meta"
+              placeholder={busy ? "Wait for the current task to finish…" : "Describe what to change…"} value={text} disabled={busy || sending}
+              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey)) void send(e); }} maxLength={BUILDER_PROMPT_LIMIT} />
+            <div className="workspace-compose-actions">
+              <button className="workspace-attach-button" type="button" disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT}
+                aria-label="Attach files to change request" title="Attach images, PDF or text and code files" onClick={()=>picker.current?.click()}>
+                {uploading ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Paperclip size={18} aria-hidden="true" />}
+              </button>
+              <p className="workspace-compose-meta" id="workspace-compose-meta">
+                <span>{pricing?.modify ?? 1} AI Coin per change</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
+              </p>
+              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request">
+                {sending ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Send size={19} aria-hidden="true" />}
+              </button>
+            </div>
           </div>
-          <div className="mt-1.5 flex flex-wrap justify-between gap-1 text-[11px] text-subtle">
-            <p>{pricing?.modify ?? 1} AI Coin per change · refunded if checks fail</p>
-            <p>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</p>
-          </div>
-          <p className="mt-1 text-[11px] text-muted">Up to 6 references, including 2 images and 1 PDF. Images and PDF: 4 MB total.</p>
+          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to="/app/billing">View billing</Link></p>}
+          {uploading && <p className="workspace-compose-hint" role="status">Uploading your references…</p>}
         </form>
       )}
+      {hasFiles && !canWrite && <p className="workspace-readonly">You have view-only access to this project.</p>}
+    </div>
+  );
+}
+
+function ProjectPreviewCard({ label, preview, onOpen }: { label: string; preview: PreviewInfo | null; onOpen: () => void }) {
+  return (
+    <div className="workspace-preview-card">
+      <span className="workspace-preview-thumb" aria-hidden="true">
+        {preview?.url ? <iframe src={preview.url} title="" tabIndex={-1} sandbox="" loading="lazy" referrerPolicy="no-referrer" /> : <PanelsTopLeft size={25} aria-hidden="true" />}
+      </span>
+      <button type="button" onClick={onOpen} aria-label={`Open preview: ${label}`}>
+        <strong>{label}</strong><span>Open preview <ArrowUpRight size={16} aria-hidden="true" /></span>
+      </button>
     </div>
   );
 }
@@ -349,14 +462,10 @@ function Progress({ job }: { job: Job | null }) {
 
 /* ---------------------------------------------------------------- preview */
 
-function PreviewPanel({ projectId, hasFiles, reloadKey, onRefresh }: { projectId: string; hasFiles: boolean; reloadKey: number; onRefresh: () => void }) {
-  const [url, setUrl] = useState<string | null>(null);
+function PreviewPanel({ hasFiles, preview, revision, onRefresh }: { hasFiles: boolean; preview: PreviewState; revision: string; onRefresh: () => void }) {
   const [vp, setVp] = useState<keyof typeof VIEWPORTS>("desktop");
-  const [sandbox, setSandbox] = useState<any>(null);
-  useEffect(() => {
-    if (!hasFiles) return;
-    api.post(`/projects/${projectId}/preview-url`).then((r) => { setUrl(r.url); setSandbox(r.sandboxPreview); }).catch(() => setUrl(null));
-  }, [projectId, hasFiles, reloadKey]);
+  const url = preview.info?.url;
+  const sandbox = preview.info?.sandboxPreview;
   return (
     <div className="h-full flex flex-col">
       <div className="h-11 shrink-0 flex items-center gap-1 px-3 border-b border-line">
@@ -369,8 +478,9 @@ function PreviewPanel({ projectId, hasFiles, reloadKey, onRefresh }: { projectId
       </div>
       <div className="flex-1 min-h-0 bg-navy-950 flex justify-center overflow-auto p-2">
         {!hasFiles ? <div className="self-center text-center text-sm text-muted px-6">The preview appears once the first build writes files.</div> :
-          !url ? <Spinner /> : (
-            <iframe key={`${url}-${reloadKey}`} src={url} title="Project preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"
+          preview.error ? <div className="self-center p-3"><Notice tone="bad">{preview.error}</Notice><Button className="mt-2" variant="outline" onClick={onRefresh}>Retry preview</Button></div> :
+          !url ? <Spinner label={preview.loading ? "Opening project preview…" : "Loading preview…"} /> : (
+            <iframe key={`${url}-${revision}`} src={url} title="Project preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"
               className="h-full bg-white rounded-md border border-line transition-all" style={{ width: VIEWPORTS[vp], maxWidth: "100%" }} />
           )}
       </div>
@@ -536,32 +646,73 @@ function FileEditor({ projectId, path, canWrite, onClose, onSaved }: any) {
 }
 
 function PublishModal({ open, onClose, project, versions, latestTest, onDone }: any) {
+  const { me } = useAuth();
+  const route = open ? `/projects/${project.id}/deployments` : null;
   const { data: caps } = useApi<any>(open ? "/capabilities" : null);
+  const { data: deploys } = useApi<any[]>(route);
+  const { data: databases } = useApi<any[]>(open ? "/databases" : null);
   const [provider, setProvider] = useState("kikoa");
   const [env, setEnv] = useState("production");
   const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const lock = useRef(false);
   const toast = useToast();
-  const providers = useMemo(() => (caps?.deployProviders ?? []).filter((p: any) => !p.planned), [caps]);
+  const destinations = (caps?.deployProviders ?? []).filter((p: any) => !p.planned);
+  const production = env === "production";
+  const latestLive = deploys?.find(d => d.environment === "production" && d.status === "live" && d.url);
+  const isVite = project.techProfile === "vite-react";
+  const isSupabase = project.techProfile === "static-supabase";
+  const eligibleDomain = me?.features?.includes("custom_domains") ?? false;
+  const selected = destinations.find((p: any) => p.id === provider);
+  const blocked = !selected?.available || (isVite && provider === "kikoa")
+    || (isSupabase && production && !databases?.some(d => d.projectId === project.id && d.environment === "production" && d.status === "active"));
+  useEffect(() => {
+    if (!open) return;
+    setFailure("");
+    setProvider(isVite ? "" : "kikoa");
+    setEnv("production");
+  }, [open, project.id, isVite]);
   return (
     <Modal open={open} onClose={onClose} title="Publish project">
       <div className="space-y-4">
-        <ol className="text-[13px] text-muted space-y-1 list-decimal pl-5">
-          <li>Validate files and run checks on checkpoint #{versions[0]?.number ?? "—"}</li><li>Build the deployment artifact{project.techProfile === "vite-react" ? " in the sandbox (type-check, lint, test, build)" : ""}</li>
-          <li>Ask for your approval (production only)</li><li>Deploy, then verify the URL responds before marking it live</li>
-        </ol>
-        {latestTest && latestTest.status === "failed" && <Notice tone="warn">The latest checks failed ({latestTest.summary}). Publishing will stop at validation until they pass.</Notice>}
-        <label className="block"><Label>Provider</Label>
+        <div className="rounded-xl border border-line bg-navy-950 p-3">
+          <p className="text-sm font-semibold">Your public address</p>
+          {latestLive ? <a href={latestLive.url} target="_blank" rel="noopener noreferrer" className="text-cyan break-all text-sm inline-block mt-1">{latestLive.url} ↗</a>
+            : <p className="text-[13px] text-muted mt-1">{caps?.kikoaHosting?.wildcardConfigured ? "KIKOA tries to verify your project’s subdomain before assigning it. If it cannot verify the subdomain, it issues a KIKOA link."
+              : "KIKOA Hosting gives your published project a shareable KIKOA link. A project subdomain is not currently configured."}</p>}
+        </div>
+        <div className="rounded-xl border border-line p-3">
+          <p className="text-sm font-semibold">Use a custom domain</p>
+          {eligibleDomain
+            ? <p className="text-[13px] text-muted mt-1">Buy a domain from a registrar, then <Link className="text-cyan" to={`/app/domains?project=${encodeURIComponent(project.id)}`}>connect it to this project</Link>. KIKOA does not charge for or register the domain.</p>
+            : <p className="text-[13px] text-muted mt-1">Custom domains require an eligible plan. <Link className="text-cyan" to="/app/billing">View plans</Link>.</p>}
+        </div>
+        {isSupabase && production && blocked && <Notice tone="warn">This app needs a verified production database. <Link to="/app/databases" className="text-cyan">Open Databases</Link>. Development credentials are never used for public releases.</Notice>}
+        {latestTest?.status === "failed" && <Notice tone="warn">Latest checks failed ({latestTest.summary}). Resolve the issues before publishing.</Notice>}
+        {failure && <Notice tone="bad">{failure}</Notice>}
+        <label className="block"><Label>Hosting provider</Label>
           <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
-            {providers.map((p: any) => <option key={p.id} value={p.id} disabled={!p.available}>{p.name}{p.available ? "" : " — connect in Settings"}</option>)}
+            <option value="" disabled>Select hosting</option>
+            {destinations.map((p: any) => <option key={p.id} value={p.id} disabled={!p.available || (isVite && p.id === "kikoa")}>{p.name}{isVite && p.id === "kikoa" ? " — static projects only" : p.available ? "" : " — connect in Settings"}</option>)}
           </Select>
-          <span className="text-[12px] text-subtle">{providers.find((p: any) => p.id === provider)?.note}</span></label>
-        <label className="block"><Label>Environment</Label>
-          <Select value={env} onChange={(e) => setEnv(e.target.value)}><option value="production">Production</option><option value="preview">Preview</option></Select></label>
-        <Button className="w-full" loading={busy} onClick={async () => {
+          <span className="text-[12px] text-subtle">{selected?.note}</span>
+        </label>
+        <label className="block"><Label>Release type</Label>
+          <Select value={env} onChange={(e) => setEnv(e.target.value)}><option value="production">Production</option><option value="preview">Preview</option></Select>
+        </label>
+        <p className="text-[13px] text-muted">Checkpoint #{versions[0]?.number ?? "—"}. {production ? "After checks, approve the public release from the Logs tab." : "A preview link won’t switch your public website."}</p>
+        <Button className="w-full" loading={busy} disabled={blocked || !versions[0]?.id} onClick={async () => {
+          if (lock.current || blocked || !versions[0]?.id) return;
+          lock.current = true;
+          setFailure("");
           setBusy(true);
-          try { await api.post(`/projects/${project.id}/deployments`, { provider, environment: env }); toast("ok", env === "production" ? "Checks running — approve in Deployments when ready." : "Preview deployment started."); onDone(); }
-          catch (e) { toast("bad", (e as Error).message); } finally { setBusy(false); }
-        }}><Rocket className="size-4" />Start publishing</Button>
+          try {
+            await api.post(`/projects/${project.id}/deployments`, { provider, environment: env, versionId: versions[0].id });
+            toast("ok", production ? "Checks running. Approve the release in Logs." : "Preview deployment started.");
+            onDone();
+          } catch (e) { setFailure(e instanceof Error ? e.message : "Could not publish this project."); }
+          finally { setBusy(false); lock.current = false; }
+        }}><Rocket className="size-4" />{production ? "Run checks" : "Create preview"}</Button>
       </div>
     </Modal>
   );

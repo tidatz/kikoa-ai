@@ -39,7 +39,7 @@ export default function Billing() {
       <h2 className="font-semibold mt-8 mb-3">Packages</h2>
       {!data.paymentsAvailable && <div className="mb-3"><Notice tone="warn">Online payments are not enabled yet — the Snippe integration is awaiting configuration by KIKOA. You can keep using the Free package.</Notice></div>}
       <PlanCards plans={data.plans} currentId={e.plan.id} paymentsAvailable={data.paymentsAvailable} onChoose={(p: any) => setBuy(p)} />
-      <p className="text-[13px] text-muted mt-3">{FAIR_USE} Choosing a lower package takes effect when the current period ends; choosing a higher one starts a new monthly period immediately after payment.</p>
+      <p className="text-[13px] text-muted mt-3">{FAIR_USE} You can schedule a return to Free. To buy a lower paid package, wait until your current period ends. An upgrade starts a new monthly period after Snippe confirms payment.</p>
 
       <Tabs className="mt-8" value={tab} onChange={setTab} tabs={[{ id: "ledger", label: "AI Coin ledger" }, { id: "payments", label: "Payment history" }]} />
       <Card className="mt-3 overflow-x-auto">

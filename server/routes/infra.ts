@@ -5,7 +5,7 @@ import {
   approvals, deployments, projects, projectVersions, databases, databaseMigrations, domains, dnsRecords, integrations,
   organizations, organizationMembers, profiles,
 } from "../../db/schema.ts";
-import { asSystem, asUser } from "../db.ts";
+import { asSystem, asUser, type Tx } from "../db.ts";
 import { body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
 import { userOf, type AuthUser } from "../auth.ts";
 import { projectFor, createApproval, recordInstantApproval } from "../access.ts";
@@ -17,9 +17,11 @@ import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../in
 import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
 import { verifyDatabase } from "../worker.ts";
 import {
-  apexOf, validHostname, requiredRecords, routingTarget, verifyRecord, checkTls, cloudflareZone,
+  apexOf, requiredRecords, routingTarget, verifyRecord, observe, cloudflareZone,
   planCloudflareChanges, applyCloudflareChanges,
 } from "../infra/dns.ts";
+import { configuredPublishBase, isHostOrChild, isProviderHostname, normalHostname } from "../infra/hosted-domains.ts";
+import { isPublicHostingAddress, probeCustomProject } from "../infra/hosting-probe.ts";
 import { saveIntegration, publicIntegration, USER_PROVIDERS } from "../infra/integrations.ts";
 import { randomToken, sha256 } from "../crypto.ts";
 import { getSetting } from "../settings.ts";
@@ -42,6 +44,7 @@ infraRoutes.get("/capabilities", async (c) => {
     dnsProviders: [{ id: "manual", name: "Manual DNS", available: true }, { id: "cloudflare", name: "Cloudflare DNS", available: connected.includes("cloudflare") }],
     databaseProviders: [{ id: "supabase", name: "Supabase PostgreSQL", available: connected.includes("supabase") }],
     registrar: { available: false, note: "KIKOA is not a domain registrar. Buy a domain from any registrar, then connect it here." },
+    kikoaHosting: { wildcardConfigured: !!configuredPublishBase(process.env.KIKOA_PUBLISH_BASE_DOMAIN, process.env.KIKOA_PUBLISH_WILDCARD_VERIFIED) },
     connected,
   });
 });
@@ -261,17 +264,32 @@ infraRoutes.post("/databases/:id/destructive-approval", async (c) => {
 
 /* ---------------------------------------------------------------- domains & DNS */
 
-async function targetFor(userId: string, projectId: string | null, siteHost: string) {
-  if (!projectId) return { provider: "kikoa", ...routingTarget("kikoa", siteHost) };
-  const [live] = await asUser(userId, (tx) => tx.select().from(deployments).where(and(eq(deployments.projectId, projectId), eq(deployments.environment, "production"), eq(deployments.status, "live"))).orderBy(desc(deployments.createdAt)).limit(1));
-  const provider = live?.provider ?? "kikoa";
-  const host = provider === "netlify" && live?.url ? new URL(live.url).host : siteHost;
-  return { provider, ...routingTarget(provider, host) };
+async function hostingConfig(c: any) {
+  const hosting = await getSetting("platform.hosting");
+  const canonical = process.env.URL;
+  const urlHost = canonical ? new URL(canonical).hostname : null;
+  const envHosts = (process.env.KIKOA_APP_HOSTS ?? "").split(",").map(normalHostname).filter(Boolean);
+  const appHosts = (hosting.appHosts ?? []).map(normalHostname).filter(Boolean);
+  const siteHost = appHosts[0] ?? normalHostname(urlHost) ?? normalHostname(new URL(c.req.url).hostname);
+  if (!siteHost) throw bad("KIKOA's platform DNS target is not configured yet.");
+  return {
+    target: { provider: "kikoa", ...routingTarget("kikoa", siteHost) },
+    siteId: hosting.netlifySiteId ?? process.env.SITE_ID ?? null,
+    protectedHosts: [siteHost, ...appHosts, ...envHosts],
+    publishBase: normalHostname(process.env.KIKOA_PUBLISH_BASE_DOMAIN),
+  };
 }
 
-async function appHost(c: any) {
-  const hosting = await getSetting("platform.hosting");
-  return hosting.appHosts?.[0] ?? new URL(c.req.url).host;
+async function requireCustomDomainPlan(tx: Tx, userId: string) {
+  const ent = await entitlements(tx, userId);
+  if (ent.plan.priceTzs <= 0 || !hasFeature(ent, "custom_domains")) throw payment("Connecting a custom domain requires an eligible paid package.");
+}
+
+async function requireKikoaPublish(tx: Tx, projectId: string) {
+  const [live] = await tx.select({ id: deployments.id }).from(deployments).where(and(eq(deployments.projectId, projectId),
+    eq(deployments.provider, "kikoa"), eq(deployments.environment, "production"), eq(deployments.status, "live"),
+    sql`${deployments.verifiedAt} is not null`)).limit(1);
+  if (!live) throw bad("Publish this project to KIKOA Hosting before connecting a custom domain. Domains for Netlify or Vercel deployments are managed in that provider's dashboard.");
 }
 
 infraRoutes.get("/domains", async (c) => {
@@ -287,83 +305,96 @@ infraRoutes.get("/domains", async (c) => {
 infraRoutes.post("/domains", rateLimit("domains", 10, 60_000), async (c) => {
   const u = userOf(c);
   const input = await body(c, z.object({ hostname: z.string().trim().toLowerCase().max(253), projectId: z.string().uuid() }));
-  const host = input.hostname.replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/\.$/, "");
-  if (!validHostname(host)) throw bad("Enter a valid domain name like example.co.tz or www.example.com.");
-  if (host.endsWith(".netlify.app") || host.endsWith(".vercel.app")) throw bad("That hostname belongs to a hosting provider and cannot be connected.");
-  const siteHost = await appHost(c);
-  const d = await asUser(u.id, async (tx) => {
+  const host = normalHostname(input.hostname);
+  if (!host) throw bad("Enter a hostname like example.co.tz or www.example.com, without https:// or a path.");
+  const cfg = await hostingConfig(c);
+  if (isProviderHostname(host) || cfg.protectedHosts.includes(host) || isHostOrChild(host, cfg.publishBase)) {
+    throw bad("KIKOA and hosting-provider hostnames cannot be connected as customer domains.");
+  }
+  const result = await asUser(u.id, async (tx) => {
     await projectFor(tx, u.id, input.projectId, "admin");
-    const ent = await entitlements(tx, u.id);
-    if (!hasFeature(ent, "custom_domains")) throw payment("Custom domains are included from the Starter package.");
+    await requireCustomDomainPlan(tx, u.id);
+    await requireKikoaPublish(tx, input.projectId);
     const [taken] = await asSystem((stx) => stx.select({ id: domains.id }).from(domains).where(eq(domains.hostname, host)));
     if (taken) throw conflict("This domain is already connected to a KIKOA account.");
     const [d] = await tx.insert(domains).values({ ownerId: u.id, projectId: input.projectId, hostname: host, verificationToken: randomToken(16), status: "pending_dns" }).returning();
-    return d;
+    const records = requiredRecords(host, d.verificationToken, cfg.target);
+    await tx.insert(dnsRecords).values(records.map((r) => ({ domainId: d.id, ...r })));
+    return { ...d, records, target: cfg.target };
   });
-  const target = await targetFor(u.id, input.projectId, siteHost);
-  const recs = requiredRecords(host, d.verificationToken, target);
-  await asUser(u.id, (tx) => tx.insert(dnsRecords).values(recs.map((r) => ({ domainId: d.id, ...r }))));
-  return ok(c, { ...d, records: recs, target }, 201);
+  return ok(c, result, 201);
 });
 
-async function domainFor(userId: string, id: string) {
-  const [d] = await asUser(userId, (tx) => tx.select().from(domains).where(eq(domains.id, id)));
-  if (!d) throw notFound("Domain");
-  return d;
+async function domainFor(userId: string, id: string, manage = false) {
+  return asUser(userId, async (tx) => {
+    const [d] = await tx.select().from(domains).where(and(eq(domains.id, id), eq(domains.ownerId, userId)));
+    if (!d) throw notFound("Domain");
+    if (manage) {
+      if (!d.projectId) throw bad("This domain is no longer linked to a project.");
+      await projectFor(tx, userId, d.projectId, "admin");
+      await requireCustomDomainPlan(tx, userId);
+    }
+    return d;
+  });
 }
 
-/** DNS → ownership → hosting attachment → HTTPS. Connected only when everything verifies. */
+/** Verify DNS, attach the alias, then check HTTPS serves this exact project rather than a generic certificate. */
 infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const d = await domainFor(u.id, c.req.param("id"));
-  const siteHost = await appHost(c);
-  const target = await targetFor(u.id, d.projectId, siteHost);
-  // Refresh routing record in case the project moved provider.
-  const wanted = requiredRecords(d.hostname, d.verificationToken, target);
-  const existing = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
-  const results: any[] = [];
-  for (const w of wanted) {
-    let row = existing.find((r: any) => r.purpose === w.purpose);
-    if (row && (row.type !== w.type || row.value !== w.value)) {
-      await asUser(u.id, (tx) => tx.update(dnsRecords).set({ type: w.type, name: w.name, value: w.value }).where(eq(dnsRecords.id, row.id)));
-    } else if (!row) [row] = await asUser(u.id, (tx) => tx.insert(dnsRecords).values({ domainId: d.id, ...w }).returning());
-    const v = await verifyRecord(w);
-    await asUser(u.id, (tx) => tx.update(dnsRecords).set({ status: v.ok ? "verified" : v.seen.length ? "mismatch" : "required", observedValues: v.seen }).where(eq(dnsRecords.id, row.id)));
-    results.push({ ...w, ok: v.ok, seen: v.seen });
-  }
-  const ownership = results.find((r) => r.purpose === "ownership")!.ok;
-  const routing = results.find((r) => r.purpose === "routing")!.ok;
-  let hosting: { ok: boolean; message: string } = { ok: false, message: "Waiting for DNS verification." };
-  let ssl: any = { status: "pending" };
+  const d = await domainFor(u.id, c.req.param("id"), true);
+  await asUser(u.id, (tx) => requireKikoaPublish(tx, d.projectId!));
+  const cfg = await hostingConfig(c);
+  const wanted = requiredRecords(d.hostname, d.verificationToken, cfg.target);
+  const results = await Promise.all(wanted.map(async (record) => ({ ...record, ...await verifyRecord(record) })));
+  const ownership = results.find((r) => r.purpose === "ownership")?.ok ?? false;
+  const routingRecord = results.find((r) => r.purpose === "routing");
+  const routing = routingRecord?.ok ?? false;
   const now = new Date();
-  if (ownership && routing) {
-    if (target.provider === "kikoa") {
-      if (d.hostingAttachedAt) hosting = { ok: true, message: "Attached to KIKOA Hosting." };
-      else {
-        try {
-          const hostingCfg = await getSetting("platform.hosting");
-          await attachPlatformAlias(d.hostname, hostingCfg.netlifySiteId ?? process.env.SITE_ID ?? null);
-          await asSystem((tx) => recordInstantApproval(tx, { userId: u.id, projectId: d.projectId, kind: "domain_alias", summary: `Attach verified domain ${d.hostname} to KIKOA Hosting`, payload: { domainId: d.id } }));
-          await asUser(u.id, (tx) => tx.update(domains).set({ hostingAttachedAt: now }).where(eq(domains.id, d.id)));
-          hosting = { ok: true, message: "Attached to KIKOA Hosting. Certificate provisioning can take a few minutes." };
-        } catch (e) { hosting = { ok: false, message: (e as Error).message }; }
+  // Store current DNS evidence before the HTTPS probe: the public route checks these fields.
+  await asUser(u.id, async (tx) => {
+    const existing = await tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id));
+    for (const { ok: verified, seen, ...record } of results) {
+      const row = existing.find((r: typeof dnsRecords.$inferSelect) => r.purpose === record.purpose);
+      const values = { ...record, status: verified ? "verified" : seen.length ? "mismatch" : "required", observedValues: seen };
+      if (row) await tx.update(dnsRecords).set(values).where(eq(dnsRecords.id, row.id));
+      else await tx.insert(dnsRecords).values({ domainId: d.id, ...values });
+    }
+    await tx.update(domains).set({ ownershipVerifiedAt: ownership ? d.ownershipVerifiedAt ?? now : null,
+      dnsVerifiedAt: routing ? d.dnsVerifiedAt ?? now : null }).where(eq(domains.id, d.id));
+  });
+  let hosting = { ok: false, message: "Waiting for DNS verification." };
+  let ssl: Awaited<ReturnType<typeof probeCustomProject>> = { status: "pending" };
+  if (ownership && routing && routingRecord) {
+    try {
+      if (!d.hostingAttachedAt) {
+        await attachPlatformAlias(d.hostname, cfg.siteId);
+        await asSystem((tx) => recordInstantApproval(tx, { userId: u.id, projectId: d.projectId, kind: "domain_alias",
+          summary: `Attach verified domain ${d.hostname} to KIKOA Hosting`, payload: { domainId: d.id } }));
+        await asUser(u.id, (tx) => tx.update(domains).set({ hostingAttachedAt: now }).where(eq(domains.id, d.id)));
       }
-    } else hosting = { ok: true, message: `Add ${d.hostname} as a custom domain in your ${target.provider} project as well (provider-side setting).` };
-    ssl = await checkTls(d.hostname);
+      hosting = { ok: true, message: "Attached to KIKOA Hosting. Certificate provisioning can take a few minutes." };
+      // Use platform addresses from the required DNS target, not a fresh customer DNS lookup.
+      const addresses = routingRecord.type === "A" ? [cfg.target.a] : await observe("A", cfg.target.cname);
+      const publicTargets = addresses.filter(isPublicHostingAddress).slice(0, 3);
+      if (!publicTargets.length) ssl = { status: "pending", error: "KIKOA's public hosting address could not be verified." };
+      else {
+        const probes = await Promise.all(publicTargets.map((address) => probeCustomProject(d.hostname, address, d.projectId!)));
+        ssl = probes.find((probe) => probe.status === "active") ?? probes[0];
+      }
+    } catch (e) { hosting = { ok: false, message: (e as Error).message }; }
   }
   const connected = ownership && routing && hosting.ok && ssl.status === "active";
   const status = connected ? "connected" : ownership && routing ? "verified" : results.some((r) => r.seen.length) ? "verifying" : "pending_dns";
   const lastCheck = { at: now.toISOString(), records: results, hosting, ssl };
   const [updated] = await asUser(u.id, (tx) => tx.update(domains).set({
-    status, lastCheck, lastCheckedAt: now, sslStatus: ssl.status ?? "pending", sslExpiresAt: ssl.validTo ? new Date(ssl.validTo) : null,
-    ownershipVerifiedAt: ownership ? d.ownershipVerifiedAt ?? now : null, dnsVerifiedAt: routing ? d.dnsVerifiedAt ?? now : null,
+    status, lastCheck, lastCheckedAt: now, sslStatus: ssl.status, sslExpiresAt: ssl.validTo ? new Date(ssl.validTo) : null,
   }).where(eq(domains.id, d.id)).returning());
   return ok(c, { domain: updated, check: lastCheck });
 });
 
 infraRoutes.get("/domains/:id/cloudflare-plan", async (c) => {
   const u = userOf(c);
-  const d = await domainFor(u.id, c.req.param("id"));
+  const d = await domainFor(u.id, c.req.param("id"), true);
   const zone = await cloudflareZone(u.id, d.hostname);
   if (!zone) throw bad(`No Cloudflare zone named ${apexOf(d.hostname)} is accessible with your token.`);
   const recs = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
@@ -378,7 +409,7 @@ infraRoutes.get("/domains/:id/cloudflare-plan", async (c) => {
 infraRoutes.post("/domains/:id/cloudflare-apply", async (c) => {
   const u = userOf(c);
   const input = await body(c, z.object({ approvalId: z.string().uuid() }));
-  const d = await domainFor(u.id, c.req.param("id"));
+  const d = await domainFor(u.id, c.req.param("id"), true);
   const [ap] = await asUser(u.id, (tx) => tx.select().from(approvals).where(eq(approvals.id, input.approvalId)));
   if (!ap || ap.kind !== "dns_change" || (ap.payload as any).domainId !== d.id) throw notFound("Approval");
   if (ap.status !== "pending" || new Date(ap.expiresAt) < new Date()) throw conflict("This DNS approval is no longer valid. Review the changes again.");
@@ -400,7 +431,8 @@ infraRoutes.post("/domains/:id/cloudflare-apply", async (c) => {
 
 infraRoutes.post("/domains/:id/primary", async (c) => {
   const u = userOf(c);
-  const d = await domainFor(u.id, c.req.param("id"));
+  const d = await domainFor(u.id, c.req.param("id"), true);
+  if (d.status !== "connected") throw bad("Verify this domain before making it primary.");
   await asUser(u.id, async (tx) => {
     await tx.update(domains).set({ isPrimary: false }).where(and(eq(domains.ownerId, u.id), eq(domains.projectId, d.projectId)));
     await tx.update(domains).set({ isPrimary: true }).where(eq(domains.id, d.id));
