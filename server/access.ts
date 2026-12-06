@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, exists, or, sql } from "drizzle-orm";
 import { approvals, organizationMembers, projects } from "../db/schema.ts";
 import type { Tx } from "./db.ts";
 import { forbidden, notFound } from "./http.ts";
@@ -11,9 +11,13 @@ const rank = { read: 1, write: 2, admin: 3 } as const;
  * Loads a project the user can see (RLS already hides others) and checks the role:
  * owner/org owner/org admin → admin, developer → write, viewer → read.
  */
+export function projectVisibleTo(tx: Tx, userId: string) {
+  return or(eq(projects.ownerId, userId), exists(tx.select({ one: sql`1` }).from(organizationMembers).where(and(eq(organizationMembers.orgId, projects.orgId), eq(organizationMembers.userId, userId)))));
+}
+
 export async function projectFor(tx: Tx, userId: string, projectId: string, need: Need = "read") {
   if (!/^[0-9a-f-]{36}$/i.test(projectId)) throw notFound("Project");
-  const [p] = await tx.select().from(projects).where(eq(projects.id, projectId));
+  const [p] = await tx.select().from(projects).where(and(eq(projects.id, projectId), projectVisibleTo(tx, userId)));
   if (!p) throw notFound("Project");
   let level: keyof typeof rank = "read";
   if (p.ownerId === userId) level = "admin";
@@ -21,7 +25,7 @@ export async function projectFor(tx: Tx, userId: string, projectId: string, need
     const [m] = await tx.select().from(organizationMembers).where(and(eq(organizationMembers.orgId, p.orgId), eq(organizationMembers.userId, userId)));
     if (!m) throw notFound("Project");
     level = m.role === "owner" || m.role === "admin" ? "admin" : m.role === "developer" ? "write" : "read";
-  }
+  } else throw notFound("Project");
   if (rank[level] < rank[need]) throw forbidden("Your role on this project does not allow this action.");
   return { project: p, level };
 }

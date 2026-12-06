@@ -11,7 +11,7 @@ import {
 import { asSystem, asUser } from "../db.ts";
 import { body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
 import { userOf, type AuthUser } from "../auth.ts";
-import { projectFor, slugify } from "../access.ts";
+import { projectFor, projectVisibleTo, slugify } from "../access.ts";
 import { enqueueJob, triggerWorker } from "../jobs.ts";
 import { getSetting } from "../settings.ts";
 import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
@@ -51,7 +51,7 @@ projectRoutes.get("/dashboard", async (c) => {
   const u = userOf(c);
   const data = await asUser(u.id, async (tx) => {
     const all = await tx.select({ id: projects.id, name: projects.name, status: projects.status, statusDetail: projects.statusDetail, techProfile: projects.techProfile, updatedAt: projects.updatedAt, slug: projects.slug })
-      .from(projects).orderBy(desc(projects.updatedAt));
+      .from(projects).where(projectVisibleTo(tx, u.id)).orderBy(desc(projects.updatedAt));
     const ids = all.map((p: any) => p.id);
     const recentJobs = ids.length ? await tx.select({ id: jobRuns.id, projectId: jobRuns.projectId, kind: jobRuns.kind, status: jobRuns.status, stage: jobRuns.stage, createdAt: jobRuns.createdAt, finishedAt: jobRuns.finishedAt, error: jobRuns.error })
       .from(jobRuns).where(inArray(jobRuns.projectId, ids)).orderBy(desc(jobRuns.createdAt)).limit(8) : [];
@@ -134,7 +134,7 @@ projectRoutes.get("/projects", async (c) => {
   const list = await asUser(u.id, (tx) => tx.select({
     id: projects.id, name: projects.name, slug: projects.slug, description: projects.description, status: projects.status, statusDetail: projects.statusDetail,
     projectType: projects.projectType, techProfile: projects.techProfile, orgId: projects.orgId, ownerId: projects.ownerId, updatedAt: projects.updatedAt, createdAt: projects.createdAt,
-  }).from(projects).orderBy(desc(projects.updatedAt)));
+  }).from(projects).where(projectVisibleTo(tx, u.id)).orderBy(desc(projects.updatedAt)));
   return ok(c, list);
 });
 
