@@ -236,3 +236,7 @@
   .workspace-compose-label{margin-bottom:3px}
   .workspace-compose-box textarea{min-height:36px;max-height:18dvh}
 }
+
+.workspace-release-actions{display:flex;align-items:center;gap:5px}
+.workspace-connector-button{display:grid;place-items:center;width:31px;height:38px;border-radius:9px;color:var(--ws-text);border:1px solid var(--ws-line)}
+.workspace-connector-button:hover{border-color:var(--ws-accent)}

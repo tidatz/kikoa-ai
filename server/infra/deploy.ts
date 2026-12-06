@@ -57,7 +57,7 @@ export async function rollbackNetlify(userId: string, siteId: string, deployId: 
   await nf(s.secret.token, `/sites/${siteId}/deploys/${deployId}/restore`, { method: "POST" });
 }
 
-export async function deployToVercel(userId: string, opts: { projectName: string; artifact: Artifact; production: boolean }): Promise<DeployResult> {
+export async function deployToVercel(userId: string, opts: { projectName: string; projectId?: string; artifact: Artifact; production: boolean }): Promise<DeployResult> {
   const s = await userSecret(userId, "vercel");
   if (!s) throw unavailable("Connect your Vercel account in Settings → Integrations to deploy to Vercel.");
   const team = s.config.teamId ? `?teamId=${encodeURIComponent(s.config.teamId)}` : "";
@@ -72,7 +72,7 @@ export async function deployToVercel(userId: string, opts: { projectName: string
   const d = await api("/v13/deployments", {
     method: "POST",
     body: JSON.stringify({
-      name: opts.projectName, target: opts.production ? "production" : undefined, projectSettings: { framework: null },
+      name: opts.projectName, project: opts.projectId, target: opts.production ? "production" : undefined, projectSettings: opts.projectId ? undefined : { framework: null },
       files: Object.entries(opts.artifact).map(([file, buf]) => ({ file, data: buf.toString("base64"), encoding: "base64" })),
     }),
   });

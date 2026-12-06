@@ -1,3 +1,4 @@
+import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -75,6 +76,10 @@ function WorkspaceView({ id }: { id?: string }) {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [connectorsOpen, setConnectorsOpen] = useState(false);
+  const [chosenRepo, setChosenRepo] = useState<string | undefined>();
+  const [publishTarget, setPublishTarget] = useState<{provider: HostingProvider; targetId: string} | undefined>();
+  const [connectorContext, setConnectorContext] = useState<{label: string; names: string[]} | null>(null);
   const [previewKey, setPreviewKey] = useState(0);
   const frameRef = useRef<HTMLDivElement>(null);
   const tabRef = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement>>>({});
@@ -152,7 +157,10 @@ function WorkspaceView({ id }: { id?: string }) {
           <Button size="sm" variant="ghost" onClick={() => setSettingsOpen(true)} aria-label="Project settings"><Settings2 className="size-4" /></Button>
           <Button size="sm" variant="outline" disabled={!hasFiles} onClick={showPreview}><Eye className="size-4" aria-hidden="true" />Preview</Button>
         </div>
-        <button className="workspace-publish" type="button" disabled={!hasFiles || !canWrite || busy} onClick={() => setPublishOpen(true)}>Publish</button>
+        <div className="workspace-release-actions">
+          {canWrite && <button className="workspace-connector-button" type="button" aria-label="Project connectors" title="Project connectors" onClick={() => setConnectorsOpen(true)}><Plug size={17} aria-hidden="true" /></button>}
+          <button className="workspace-publish" type="button" disabled={!hasFiles || !canWrite || busy} onClick={() => { setPublishTarget(undefined); setPublishOpen(true); }}>Publish</button>
+        </div>
       </header>
 
       <div className="workspace-tabs" role="tablist" aria-label="Workspace panels">
@@ -170,7 +178,7 @@ function WorkspaceView({ id }: { id?: string }) {
         </section>
         <section className="workspace-chat" id="workspace-panel-chat" role="region" aria-label="Project chat">
           <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
-            preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
+            connectorContext={connectorContext} preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
             onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
         </section>
         <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
@@ -182,8 +190,13 @@ function WorkspaceView({ id }: { id?: string }) {
       </div>
 
       <FileEditor projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); reloadPreview(); }} />
-      <PublishModal open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
-      <ProjectSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} project={project} spec={spec} access={access} onChanged={reload} />
+      <PublishModal preset={publishTarget} open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
+      <ConnectorsModal projectId={project.id} canAdmin={access === "admin"} open={connectorsOpen} onClose={() => setConnectorsOpen(false)}
+        onUpdated={reload}
+        onPublish={(provider, targetId) => { setConnectorsOpen(false); setPublishTarget({ provider, targetId }); setPublishOpen(true); }}
+        onGitHub={(repo) => { setConnectorsOpen(false); setChosenRepo(repo); setSettingsOpen(true); }}
+        onContext={(label, names) => { setConnectorsOpen(false); setConnectorContext({ label, names }); setMobileTab("chat"); }} />
+      <ProjectSettings selectedRepo={chosenRepo} open={settingsOpen} onClose={() => setSettingsOpen(false)} project={project} spec={spec} access={access} onChanged={reload} />
     </div>
   );
 }
@@ -233,9 +246,16 @@ function LeftPanel({ data, onOpen }: { data: any; onOpen: (p: string) => void })
 
 /* ---------------------------------------------------------------- center */
 
-function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab }: any) {
+function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab, connectorContext }: any) {
   const { project, spec } = data;
   const [text, setText] = useState("");
+  useEffect(() => {
+    if (!connectorContext) return;
+    const json = JSON.stringify(connectorContext.names.slice(0, 30).map((x: string) => x.slice(0, 100)));
+    const context = `Connector reference (metadata only): ${connectorContext.label} = ${json}`;
+    setText((previous) => previous.trim() && previous.length + context.length + 2 > BUILDER_PROMPT_LIMIT
+      ? previous : (previous.trim() ? `${previous}\n\n${context}` : context));
+  }, [connectorContext]);
   const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -645,7 +665,7 @@ function FileEditor({ projectId, path, canWrite, onClose, onSaved }: any) {
   );
 }
 
-function PublishModal({ open, onClose, project, versions, latestTest, onDone }: any) {
+function PublishModal({ open, onClose, project, versions, latestTest, onDone, preset }: { preset?: { provider: HostingProvider; targetId: string }; [key: string]: any }) {
   const { me } = useAuth();
   const route = open ? `/projects/${project.id}/deployments` : null;
   const { data: caps } = useApi<any>(open ? "/capabilities" : null);
@@ -653,6 +673,11 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone }: 
   const { data: databases } = useApi<any[]>(open ? "/databases" : null);
   const [provider, setProvider] = useState("kikoa");
   const [env, setEnv] = useState("production");
+  const [targetId, setTargetId] = useState("");
+  const external = provider === "netlify" || provider === "vercel";
+  const { data: targetData, error: targetError, loading: loadingTargets } = useApi<{ resources: {id: string; name: string}[] }>(open && external
+    ? `/projects/${project.id}/connectors/${provider}/resources` : null);
+  const validTarget = !targetId || (!loadingTargets && !targetError && targetData?.resources.some(r => r.id === targetId));
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
   const lock = useRef(false);
@@ -664,14 +689,15 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone }: 
   const isSupabase = project.techProfile === "static-supabase";
   const eligibleDomain = me?.features?.includes("custom_domains") ?? false;
   const selected = destinations.find((p: any) => p.id === provider);
-  const blocked = !selected?.available || (isVite && provider === "kikoa")
+  const blocked = !validTarget || !selected?.available || (isVite && provider === "kikoa")
     || (isSupabase && production && !databases?.some(d => d.projectId === project.id && d.environment === "production" && d.status === "active"));
   useEffect(() => {
     if (!open) return;
     setFailure("");
-    setProvider(isVite ? "" : "kikoa");
-    setEnv("production");
-  }, [open, project.id, isVite]);
+    setProvider(preset?.provider ?? (isVite ? "" : "kikoa"));
+    setTargetId(preset?.targetId ?? "");
+    setEnv(preset ? "preview" : "production");
+  }, [open, project.id, isVite, preset]);
   return (
     <Modal open={open} onClose={onClose} title="Publish project">
       <div className="space-y-4">
@@ -691,12 +717,20 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone }: 
         {latestTest?.status === "failed" && <Notice tone="warn">Latest checks failed ({latestTest.summary}). Resolve the issues before publishing.</Notice>}
         {failure && <Notice tone="bad">{failure}</Notice>}
         <label className="block"><Label>Hosting provider</Label>
-          <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
+          <Select value={provider} onChange={(e) => { setProvider(e.target.value); setTargetId(""); }}>
             <option value="" disabled>Select hosting</option>
             {destinations.map((p: any) => <option key={p.id} value={p.id} disabled={!p.available || (isVite && p.id === "kikoa")}>{p.name}{isVite && p.id === "kikoa" ? " — static projects only" : p.available ? "" : " — connect in Settings"}</option>)}
           </Select>
           <span className="text-[12px] text-subtle">{selected?.note}</span>
         </label>
+        {external && <label className="block"><Label>Destination in your account</Label>
+          <Select value={targetId} disabled={loadingTargets} onChange={(e) => setTargetId(e.target.value)}>
+            <option value="">{project.settings?.netlifySiteId && provider === "netlify" ? "Use previous KIKOA destination" : "Use the default KIKOA project name"}</option>
+            {targetId && !targetData?.resources.some(r => r.id === targetId) && <option value={targetId} disabled>{loadingTargets ? "Checking selected target…" : "Selected target unavailable"}</option>}
+            {(targetData?.resources ?? []).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </Select>
+          {targetError && <span className="text-xs text-warn block">{targetError}</span>}
+        </label>}
         <label className="block"><Label>Release type</Label>
           <Select value={env} onChange={(e) => setEnv(e.target.value)}><option value="production">Production</option><option value="preview">Preview</option></Select>
         </label>
@@ -707,7 +741,7 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone }: 
           setFailure("");
           setBusy(true);
           try {
-            await api.post(`/projects/${project.id}/deployments`, { provider, environment: env, versionId: versions[0].id });
+            await api.post(`/projects/${project.id}/deployments`, { provider, environment: env, versionId: versions[0].id, ...(external && targetId ? { targetId } : {}) });
             toast("ok", production ? "Checks running. Approve the release in Logs." : "Preview deployment started.");
             onDone();
           } catch (e) { setFailure(e instanceof Error ? e.message : "Could not publish this project."); }
@@ -718,10 +752,11 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone }: 
   );
 }
 
-function ProjectSettings({ open, onClose, project, spec, access, onChanged }: any) {
+function ProjectSettings({ open, onClose, project, spec, access, onChanged, selectedRepo }: any) {
   const nav = useNavigate(); const toast = useToast();
   const [name, setName] = useState(project.name);
   const [repo, setRepo] = useState(project.settings?.github?.repo ?? `kikoa-${project.slug}`);
+  useEffect(() => { if (open && selectedRepo) setRepo(selectedRepo); }, [open, selectedRepo]);
   const [confirmName, setConfirmName] = useState("");
   const [idea, setIdea] = useState(spec?.brief?.idea ?? "");
   const [busy, setBusy] = useState<string | null>(null);
@@ -740,7 +775,7 @@ function ProjectSettings({ open, onClose, project, spec, access, onChanged }: an
           <Textarea rows={4} value={idea} onChange={(e) => setIdea(e.target.value)} />
           <Button variant="outline" disabled={access === "read" || idea.length < 20} loading={busy === "plan"} onClick={() => act("plan", () => api.post(`/projects/${project.id}/plan`, { idea }, { idempotent: true }), "Re-planning started")}>Generate new plan</Button></section>
         <section className="space-y-2"><Label hint="Pro and above">Sync to GitHub</Label>
-          <div className="flex gap-2"><Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/repo or repo" /><Button variant="outline" loading={busy === "gh"} onClick={() => act("gh", () => api.post(`/projects/${project.id}/github`, { repo, private: true }), "Pushed to GitHub")}>Push</Button></div>
+          <div className="flex gap-2"><Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/repo or repo" /><Button variant="outline" loading={busy === "gh"} disabled={access === "read"} onClick={() => { if (confirm(`Push the current project files to "${repo}"? Matching files on the default branch will be updated. Connected CI may run.`)) void act("gh", () => api.post(`/projects/${project.id}/github`, { repo, private: true }), "Pushed to GitHub"); }}>Push</Button></div>
           {project.settings?.github && <p className="text-[12px] text-subtle">Last sync: {project.settings.github.repo} · {ago(project.settings.github.syncedAt)}</p>}</section>
         {access === "admin" && <section className="space-y-2 border-t border-line pt-5"><Label>Delete project</Label>
           <p className="text-[13px] text-muted">Permanently deletes files, checkpoints and history. Type <strong className="text-white">{project.name}</strong> to confirm.</p>

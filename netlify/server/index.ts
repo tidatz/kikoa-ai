@@ -6,6 +6,7 @@ import { publicRoutes } from "../../server/routes/public.ts";
 import { projectRoutes } from "../../server/routes/projects.ts";
 import { starterRoutes } from "../../server/routes/starters.ts";
 import { infraRoutes } from "../../server/routes/infra.ts";
+import { connectorRoutes } from "../../server/routes/connectors.ts";
 import { billingRoutes, webhookRoutes } from "../../server/routes/billing.ts";
 import { adminRoutes } from "../../server/routes/admin.ts";
 
@@ -40,6 +41,7 @@ api.use("*", sameOrigin, authenticate);
 api.route("/", projectRoutes);
 api.route("/", starterRoutes);
 api.route("/", infraRoutes);
+api.route("/", connectorRoutes);
 api.route("/", billingRoutes);
 const admin = new Hono();
 admin.use("*", requireAdmin);
