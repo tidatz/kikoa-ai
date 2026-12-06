@@ -72,11 +72,21 @@ export async function runPlan(job: JobRow) {
   // Older specs may already contain image payloads; newly uploaded media stays in private Blob storage.
   const images = media.images.length ? media.images : (brief.images ?? []).slice(0, 2);
   const usesReferences = Boolean(refText || images.length || media.documents.length);
-  const analysis = await runAi({
-    route: "requirements", agentRole: "product_analyst", system: ANALYST_SYSTEM + REFERENCE_BOUNDARY, ctx: ctx(job),
-    images, documents: media.documents, cacheable: !usesReferences,
-    prompt: `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\nSelected starter: ${brief.entryTemplate || "none"}\n\n${refText}`,
+  const analysisPrompt = `Project name: ${project.name}\nRequested project type: ${brief.projectType || "identify it"}\n\nIdea:\n${brief.idea}\n\nSelected starter: ${brief.entryTemplate || "none"}\n\n${refText}`;
+  const analyse = (compact: boolean) => runAi({
+    route: "requirements", agentRole: "product_analyst", ctx: ctx(job),
+    system: ANALYST_SYSTEM + REFERENCE_BOUNDARY
+      + "\nReturn compact JSON only: no restating the brief, combine repeated requirements, keep copy explicitly supplied by the customer verbatim, and use one short sentence per feature. Group nonessential requests as later-phase features."
+      + (compact ? "\nKeep the entire object under 750 words. Preserve the first usable scope and any essential user-provided text. Use empty arrays when a section is not applicable." : ""),
+    images, documents: media.documents, cacheable: !usesReferences, prompt: analysisPrompt,
   });
+  let analysis;
+  try { analysis = await analyse(false); }
+  catch (err) {
+    if (!/output hit the token limit/i.test((err as Error).message ?? "")) throw err;
+    await addEvent(job.id, "info", "The initial requirements were too long. Retrying with a shorter plan.");
+    analysis = await analyse(true);
+  }
   const requirements = parseJson(analysis.text);
   await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
   await asSystem((tx) => tx.update(projectSpecs).set({ requirements }).where(eq(projectSpecs.id, spec.id)));
