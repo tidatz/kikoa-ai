@@ -1,7 +1,7 @@
 import { getStore } from "@netlify/blobs";
 import { AppError, bad, forbidden } from "./http.ts";
 import { fetchPublicText, htmlToText } from "./infra/safe-fetch.ts";
-import { BUILDER_IMAGE_LIMIT, BUILDER_PDF_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_DOCUMENT_BYTE_LIMIT } from "../src/lib/attachment-limits.ts";
+import { attachmentPath, BUILDER_REFERENCE_LIMIT, BUILDER_TOTAL_BYTE_LIMIT, BUILDER_IMAGE_LIMIT, BUILDER_PDF_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_DOCUMENT_BYTE_LIMIT } from "../src/lib/attachment-limits.ts";
 import { attachmentName, isImageType, isTextType, validAttachmentBytes, type ImageMediaType } from "./attachment-format.ts";
 
 export type MediaReferences = {
@@ -16,7 +16,9 @@ export async function resolveReferences(userId: string, refs: { key?: string; ur
   const images: MediaReferences["images"] = [];
   const documents: MediaReferences["documents"] = [];
   const mediaKeys: string[] = [];
+  if (refs.length > BUILDER_REFERENCE_LIMIT) throw bad("Attach at most six files or reference links per request.");
   let mediaBytes = 0;
+  let totalBytes = 0;
   const seen = new Set<string>();
   for (const r of refs) {
     if (r.key) {
@@ -25,12 +27,17 @@ export async function resolveReferences(userId: string, refs: { key?: string; ur
       seen.add(r.key);
       const res = await getStore("kikoa-uploads").getWithMetadata(r.key, { type: "arrayBuffer" });
       if (!res?.data) throw bad("A reference file is no longer available. Attach it again.");
-      const name = attachmentName(String(res.metadata?.name ?? ""));
+      const storedName = String(res.metadata?.name ?? "");
+      const name = storedName ? attachmentPath(storedName) : attachmentName(storedName);
+      if (!name) throw bad("An attachment has an invalid or excluded path. Remove it and attach a supported file.");
+
       const type = String(res.metadata?.type ?? "");
       const bytes = Buffer.from(res.data as ArrayBuffer);
       if (bytes.length > (isImageType(type) ? BUILDER_IMAGE_BYTE_LIMIT : BUILDER_DOCUMENT_BYTE_LIMIT) || !validAttachmentBytes(bytes, type)) {
         throw bad(`“${name}” does not match its format or is too large. Attach it again as a supported file.`);
       }
+      totalBytes += bytes.length;
+      if (totalBytes > BUILDER_TOTAL_BYTE_LIMIT) throw bad("Attachments must total 8 MB or less.");
       if (isImageType(type) || type === "application/pdf") {
         mediaKeys.push(r.key);
         mediaBytes += bytes.length;
@@ -44,7 +51,7 @@ export async function resolveReferences(userId: string, refs: { key?: string; ur
         }
       } else if (isTextType(type)) {
         const content = bytes.toString("utf8");
-        references.push({ name, text: (type === "text/html" ? htmlToText(content) : content).slice(0, 12_000) });
+        references.push({ name, text: content.slice(0, 12_000) });
       }
     } else if (r.url) {
       if (seen.has(r.url)) continue;

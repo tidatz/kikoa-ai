@@ -1,24 +1,14 @@
-const imageTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+import { builderAttachmentType, BUILDER_IMAGE_TYPES } from "../src/lib/attachment-limits.ts";
+
+const imageTypes = BUILDER_IMAGE_TYPES;
 export type ImageMediaType = typeof imageTypes[number];
 export const isImageType = (v: string): v is ImageMediaType => (imageTypes as readonly string[]).includes(v);
-const typeByExt: Record<string, string> = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif",
-  pdf: "application/pdf", txt: "text/plain", md: "text/markdown", csv: "text/csv",
-  json: "application/json", html: "text/html", css: "text/css", js: "text/plain", ts: "text/plain",
-  xml: "text/plain", yml: "text/plain", yaml: "text/plain", sql: "text/plain",
-};
 const textTypes = new Set(["text/plain", "text/markdown", "text/csv", "text/html", "application/json", "text/css",
   "text/javascript", "application/javascript", "text/typescript", "application/typescript", "text/xml", "application/xml",
   "text/yaml", "application/yaml", "application/x-yaml", "application/sql"]);
 export const isTextType = (v: string) => textTypes.has(v);
 
-export function attachmentType(name: string, declared: string) {
-  const mime = declared.split(";")[0].trim().toLowerCase();
-  if (mime === "application/vnd.ms-excel" && /\.csv$/i.test(name)) return "text/csv";
-  if (mime && mime !== "application/octet-stream") return mime;
-  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? "";
-  return Object.hasOwn(typeByExt, ext) ? typeByExt[ext] : "";
-}
+export const attachmentType = builderAttachmentType;
 
 export function validAttachmentBytes(bytes: Buffer, type: string): boolean {
   const header = bytes.subarray(0, 12);

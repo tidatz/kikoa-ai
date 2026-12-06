@@ -9,11 +9,7 @@ import { Terms, Privacy } from "./pages/Legal";
 import StudioShell from "./components/StudioShell";
 
 const BuildEntry = lazy(() => import("./pages/BuildEntry"));
-const Overview = lazy(() => import("./pages/studio/Overview"));
-const Projects = lazy(() => import("./pages/studio/Projects"));
-const NewProject = lazy(() => import("./pages/studio/NewProject"));
 const Workspace = lazy(() => import("./pages/studio/Workspace"));
-const Templates = lazy(() => import("./pages/studio/Templates"));
 const Domains = lazy(() => import("./pages/studio/Domains"));
 const Databases = lazy(() => import("./pages/studio/Databases"));
 const Deployments = lazy(() => import("./pages/studio/Deployments"));
@@ -26,7 +22,7 @@ function Protected({ children, admin }: { children: ReactNode; admin?: boolean }
   const loc = useLocation();
   if (!ready) return <Spinner label="Loading KIKOA…" />;
   if (!signedIn) return <Navigate to={`/login?next=${encodeURIComponent(loc.pathname + loc.search)}`} replace />;
-  if (admin && !isAdmin(me)) return <Navigate to="/app" replace />;
+  if (admin && !isAdmin(me)) return <Navigate to="/build" replace />;
   return <>{children}</>;
 }
 
@@ -43,12 +39,12 @@ export default function App() {
           <Route path="/reset-password" element={<ResetPassword />} />
           <Route path="/terms" element={<Terms />} />
           <Route path="/privacy" element={<Privacy />} />
+          <Route path="/app" element={<Navigate to="/build" replace />} />
+          <Route path="/app/projects" element={<Navigate to="/build#recent" replace />} />
+          <Route path="/app/projects/new" element={<Navigate to="/build" replace />} />
+          <Route path="/app/templates" element={<Navigate to="/build#templates" replace />} />
           <Route path="/app/projects/:id" element={<Protected><Workspace /></Protected>} />
           <Route path="/app" element={<Protected><StudioShell /></Protected>}>
-            <Route index element={<Overview />} />
-            <Route path="projects" element={<Projects />} />
-            <Route path="projects/new" element={<NewProject />} />
-            <Route path="templates" element={<Templates />} />
             <Route path="domains" element={<Domains />} />
             <Route path="databases" element={<Databases />} />
             <Route path="deployments" element={<Deployments />} />

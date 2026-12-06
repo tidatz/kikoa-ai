@@ -1,6 +1,6 @@
 const KEY = "kikoa.entry.v1";
 const TTL = 7 * 24 * 3600 * 1000;
-export type EntryDraft = { id: string; idea: string; template: string; pending: boolean; maxCoins?: number; savedAt: number };
+export type EntryDraft = { id: string; idea: string; template: string; pending: boolean; maxCoins?: number; attachmentCount?: number; attachmentDraftId?: string; ownerId?: string; savedAt: number };
 let fallback: EntryDraft | null = null;
 
 export const emptyEntry = (): EntryDraft => ({ id: crypto.randomUUID(), idea: "", template: "", pending: false, savedAt: Date.now() });
@@ -22,7 +22,7 @@ export function clearEntry(id: string) {
   try { localStorage.removeItem(KEY); } catch { /* ephemeral storage */ }
 }
 export function authNext(value: string | null) {
-  if (!value || !/^\/(?:app(?:\/|\?|$)|build(?:\?|$))/.test(value) || value.includes("\\")) return "/app";
+  if (!value || !/^\/(?:app(?:\/|\?|$)|build(?:\?|$))/.test(value) || value.includes("\\")) return "/build";
   return value;
 }
 export const continueUrl = "/build?resume=1";

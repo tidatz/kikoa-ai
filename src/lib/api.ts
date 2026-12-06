@@ -30,7 +30,12 @@ export const api = {
   put: <T = any>(p: string, body: unknown) => raw(p, { method: "PUT", body: JSON.stringify(body) }) as Promise<T>,
   patch: <T = any>(p: string, body: unknown) => raw(p, { method: "PATCH", body: JSON.stringify(body) }) as Promise<T>,
   del: <T = any>(p: string, body?: unknown) => raw(p, { method: "DELETE", body: body === undefined ? undefined : JSON.stringify(body) }) as Promise<T>,
-  upload: (file: File) => { const f = new FormData(); f.append("file", file); return raw("/uploads", { method: "POST", body: f }); },
+  upload: (file: File, relativeName?: string) => {
+    const f = new FormData();
+    f.append("file", file, file.name.split("/").at(-1) ?? file.name);
+    if (relativeName) f.append("relativePath", relativeName);
+    return raw("/uploads", { method: "POST", body: f });
+  },
 };
 
 export const tzs = (n: number) => `TZS ${n.toLocaleString("en-US")}`;

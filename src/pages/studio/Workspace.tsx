@@ -3,17 +3,18 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowUpRight, ChevronLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
-  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, PanelsTopLeft, ListChecks, Paperclip, X,
+  CheckCircle2, XCircle, Circle, Loader2, Terminal, FlaskConical, History, Play, RotateCcw, Save, Coins, AlertTriangle, PanelsTopLeft, ListChecks, X,
 } from "lucide-react";
 import { api, ago, fmtDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT, BUILDER_UPLOAD_ACCEPT, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_IMAGE_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_PDF_LIMIT } from "../../lib/attachment-limits";
+import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../lib/attachment-limits";
+import AttachmentPicker, { uploadBuilderAttachments, type BuilderAttachment, type AttachmentSelection } from "../../components/AttachmentPicker";
 
 import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
 
 import "./Workspace.css";
 
-type ChatAttachment = {key: string; name: string; size: number; kind: "image"|"text"|"pdf"};
+
 
 type Job = { id: string; kind: string; status: string; stage: string | null; progress: number; error: string | null; events: any[]; tasks: any[] };
 
@@ -121,7 +122,7 @@ function WorkspaceView({ id }: { id?: string }) {
   }, [data?.project?.id]);
 
   if (loading && !data) return <Spinner label="Opening workspace…" />;
-  if (error || !data) return <div className="p-6"><Notice tone="bad">{error ?? "This workspace could not be opened."}</Notice><Link to="/app/projects" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;
+  if (error || !data) return <div className="p-6"><Notice tone="bad">{error ?? "This workspace could not be opened."}</Notice><Link to="/build#recent" className="text-cyan text-sm mt-3 inline-block">← Back to projects</Link></div>;
   const { project, spec, files, versions, latestTest, access } = data;
   const canWrite = access !== "read";
   const busy = !!activeJobId;
@@ -146,8 +147,8 @@ function WorkspaceView({ id }: { id?: string }) {
   return (
     <div className="kikoa-workspace" ref={frameRef}>
       <header className="workspace-masthead">
-        <Link to="/app/projects" aria-label="Back to projects" className="workspace-back"><ChevronLeft size={23} aria-hidden="true" /></Link>
-        <Link to="/app" aria-label="KIKOA Studio" className="workspace-brand"><WorkspaceMark /></Link>
+        <Link to="/build#recent" aria-label="Back to recent projects" className="workspace-back"><ChevronLeft size={23} aria-hidden="true" /></Link>
+        <Link to="/build" aria-label="KIKOA Studio" className="workspace-brand"><WorkspaceMark /></Link>
         <div className="workspace-context">
           <div><h1 title={project.name}>{project.name}</h1><p>{statusLine}</p></div>
           <span className="workspace-desktop"><StatusBadge status={project.status} /></span>
@@ -257,10 +258,10 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
       ? previous : (previous.trim() ? `${previous}\n\n${context}` : context));
   }, [connectorContext]);
   const [sending, setSending] = useState(false);
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useState<BuilderAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
-  const picker = useRef<HTMLInputElement>(null);
+  const uploadLock = useRef(false);
   const submitLock = useRef(false);
   const requestKey = useRef<{body: string; key: string} | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
@@ -278,31 +279,22 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const canPreview = hasFiles && !busy && ["ready_for_review", "published"].includes(project.status);
   const showPlan = spec?.architecture && ["plan_ready"].includes(project.status) || (spec?.architecture && !hasFiles && !busy);
 
-  const upload = async (incoming: FileList | null) => {
-    if (!incoming?.length || uploading || sending || busy) return;
-    setUploading(true);
-    setUploadError("");
-    const next = [...attachments];
-    const errors: string[] = [];
+  const upload = async (selection: AttachmentSelection) => {
+    if (uploadLock.current || sending || busy) return;
+    uploadLock.current = true;
+    setUploading(true); setUploadError("");
     try {
-      for (const file of Array.from(incoming)) {
-        if (next.length >= BUILDER_REFERENCE_LIMIT) { errors.push("Attach at most six files per message."); break; }
-        const image = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-        const pdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-        if (file.size > (image ? BUILDER_IMAGE_BYTE_LIMIT : BUILDER_DOCUMENT_BYTE_LIMIT)) { errors.push(`${file.name}: ${image ? "image limit is 3 MB" : "document limit is 1 MB"}.`); continue; }
-        if (image && next.filter(r => r.kind === "image").length >= BUILDER_IMAGE_LIMIT) { errors.push("Attach at most two images per message."); continue; }
-        if (pdf && next.filter(r => r.kind === "pdf").length >= BUILDER_PDF_LIMIT) { errors.push("Attach at most one PDF per message."); continue; }
-        if ((image || pdf) && next.filter(r => r.kind !== "text").reduce((sum, r) => sum + r.size, file.size) > BUILDER_MEDIA_BYTE_LIMIT) { errors.push("Images and PDF together must be 4 MB or less."); continue; }
-        try { next.push(await api.upload(file) as ChatAttachment); setAttachments([...next]); }
-        catch (err) { errors.push(`${file.name}: ${(err as Error).message}`); }
-      }
-    } finally { setUploadError([...new Set(errors)].join(" ")); setUploading(false); if (picker.current) picker.current.value = ""; }
+      const result = await uploadBuilderAttachments(selection, attachments);
+      setAttachments(result.attachments);
+      setUploadError(result.notes.join(" "));
+    } catch (error) { setUploadError(error instanceof Error ? error.message : "Could not upload attachments."); }
+    finally { uploadLock.current = false; setUploading(false); }
   };
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
     const content = text.trim();
-    if (submitLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
+    if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
     const payload = { content, references: attachments.map(({ key }) => ({ key })) };
     const body = JSON.stringify(payload);
     if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
@@ -355,7 +347,6 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
       {hasFiles && canWrite && (
         <form onSubmit={send} className="workspace-composer">
           <label className="workspace-compose-label" htmlFor={titleId}>Message Kikoa</label>
-          <input ref={picker} type="file" multiple hidden accept={BUILDER_UPLOAD_ACCEPT} onChange={e=>void upload(e.target.files)} />
           {attachments.length > 0 && <ul className="workspace-attachments" aria-label="Attached references">
             {attachments.map(ref=><li key={ref.key}><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden="true" size={15} /></button></li>)}
           </ul>}
@@ -365,10 +356,8 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
               placeholder={busy ? "Wait for the current task to finish…" : "Describe what to change…"} value={text} disabled={busy || sending}
               onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey)) void send(e); }} maxLength={BUILDER_PROMPT_LIMIT} />
             <div className="workspace-compose-actions">
-              <button className="workspace-attach-button" type="button" disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT}
-                aria-label="Attach files to change request" title="Attach images, PDF or text and code files" onClick={()=>picker.current?.click()}>
-                {uploading ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Paperclip size={18} aria-hidden="true" />}
-              </button>
+              <AttachmentPicker className="workspace-attach-button" onSelect={upload}
+                disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT} />
               <p className="workspace-compose-meta" id="workspace-compose-meta">
                 <span>{pricing?.modify ?? 1} AI Coin per change</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
               </p>
@@ -780,7 +769,7 @@ function ProjectSettings({ open, onClose, project, spec, access, onChanged, sele
         {access === "admin" && <section className="space-y-2 border-t border-line pt-5"><Label>Delete project</Label>
           <p className="text-[13px] text-muted">Permanently deletes files, checkpoints and history. Type <strong className="text-white">{project.name}</strong> to confirm.</p>
           <div className="flex gap-2"><Input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} /><Button variant="danger" disabled={confirmName !== project.name} loading={busy === "del"}
-            onClick={async () => { setBusy("del"); try { await api.del(`/projects/${project.id}`, { confirmName }); nav("/app/projects"); } catch (e) { toast("bad", (e as Error).message); setBusy(null); } }}>Delete</Button></div></section>}
+            onClick={async () => { setBusy("del"); try { await api.del(`/projects/${project.id}`, { confirmName }); nav("/build#recent"); } catch (e) { toast("bad", (e as Error).message); setBusy(null); } }}>Delete</Button></div></section>}
       </div>
     </Modal>
   );
