@@ -8,7 +8,7 @@ import { ANALYST_SYSTEM, ARCHITECT_SYSTEM, ENGINEER_SYSTEM, RETRIEVAL_SYSTEM, DE
 import { getSetting } from "../settings.ts";
 import { addEvent, setStage, type JobRow } from "../jobs.ts";
 import { applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
-import { availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
+import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
 import { runStaticChecks, summarize, type Check } from "./qa.ts";
 
 type Project = typeof projects.$inferSelect;
@@ -115,11 +115,12 @@ export async function runPlan(job: JobRow) {
     arch = await planArchitecture(true);
   }
   const architecture = parseJson(arch.text);
-  const chosen = profiles.find((p) => p.id === architecture.techProfile && p.usable);
-  if (!chosen) {
-    architecture.rationale = `${architecture.rationale ?? ""} (KIKOA switched to static-web because "${architecture.techProfile}" is not available for this account.)`;
-    architecture.techProfile = "static-web";
+  const profile = assessPlannedProfile(profiles, architecture.techProfile, requirements, architecture);
+  if (profile.reason) {
+    await assistantSay(project.id, profile.reason, job.id);
+    throw new Error(profile.reason);
   }
+  architecture.techProfile = profile.id;
   architecture.tasks = (architecture.tasks ?? []).slice(0, limits.maxTasksPerBuild);
   await asSystem(async (tx) => {
     await tx.update(projectSpecs).set({ architecture }).where(eq(projectSpecs.id, spec.id));

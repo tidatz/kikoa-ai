@@ -55,3 +55,21 @@ export function availableProfiles(connected: string[]) {
 
 /** Reserved file written by KIKOA (never by the AI) with the browser-safe database config. */
 export const RESERVED_CONFIG = "kikoa.config.js";
+
+
+// Do not charge for building a frontend substitute for a backend request.
+export function assessPlannedProfile(
+  profiles: readonly (Pick<TechProfile, "id"> & { usable: boolean })[],
+  requested: unknown,
+  requirements: { auth?: { required?: boolean }; data?: { persistenceRequired?: boolean }; payments?: { required?: boolean } },
+  architecture: { database?: { required?: boolean } },
+) {
+  const chosen = profiles.find(p => p.id === requested && p.usable);
+  if (!chosen) return { reason: "The requested technology is not available. No build was started. Choose a supported stack or connect the required integration." } as const;
+  const needsBackend = requirements.auth?.required === true || requirements.data?.persistenceRequired === true
+    || requirements.payments?.required === true || architecture.database?.required === true;
+  if (chosen.id === "static-web" && needsBackend) {
+    return { reason: "This project needs a backend for login, stored data or payments. A frontend-only build was not started. Use a full-stack plan with the required services." } as const;
+  }
+  return { id: chosen.id } as const;
+}
