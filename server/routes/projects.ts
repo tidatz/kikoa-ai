@@ -18,7 +18,9 @@ import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlement
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
 import { runStaticChecks, summarize } from "../engine/qa.ts";
 import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
-import { fetchPublicText, htmlToText } from "../infra/safe-fetch.ts";
+import { attachmentName, attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
+import { resolveReferences } from "../attachments.ts";
+import { BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../src/lib/attachment-limits.ts";
 import { sign, randomToken } from "../crypto.ts";
 import { rateLimit } from "../ratelimit.ts";
 import { syncToGitHub } from "../infra/github.ts";
@@ -29,6 +31,11 @@ type Env = { Variables: { user: AuthUser } };
 export const projectRoutes = new Hono<Env>();
 const origin = (c: any) => new URL(c.req.url).origin;
 const idem = (c: any) => c.req.header("idempotency-key")?.slice(0, 80) ?? null;
+const stableUuid = (hex: string) => hex.replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5");
+const publicJob = (job: typeof jobRuns.$inferSelect) => {
+  const { attachmentKeys, ...visibleInput } = (job.input ?? {}) as Record<string, unknown>;
+  return { ...job, input: visibleInput };
+};
 
 /* ---------------------------------------------------------------- me & dashboard */
 
@@ -79,53 +86,27 @@ projectRoutes.get("/estimate", async (c) => {
 
 /* ---------------------------------------------------------------- uploads */
 
-const TEXT_TYPES = ["text/plain", "text/markdown", "text/csv", "application/json", "text/html"];
-const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const ReferenceInput = z.array(z.object({ key: z.string().max(200).optional(), url: z.string().url().max(500).optional() })
+  .refine(r => Boolean(r.key) !== Boolean(r.url), "Choose one file or URL for each reference."))
+  .max(BUILDER_REFERENCE_LIMIT).default([]);
 
 projectRoutes.post("/uploads", rateLimit("upload", 20, 60_000), async (c) => {
   const u = userOf(c);
   const form = await c.req.formData().catch(() => null);
   const file = form?.get("file");
   if (!(file instanceof File)) throw bad("Attach a file in the 'file' field.");
-  const type = file.type || "application/octet-stream";
-  const isText = TEXT_TYPES.includes(type) || /\.(txt|md|csv|json)$/i.test(file.name);
-  const isImage = IMAGE_TYPES.includes(type);
-  if (!isText && !isImage && type !== "application/pdf") throw bad("Supported: images (PNG, JPEG, WebP, GIF), text, Markdown, CSV, JSON, HTML and PDF.");
-  if (file.size > (isImage ? 3_000_000 : 1_000_000)) throw bad(isImage ? "Images must be under 3 MB." : "Documents must be under 1 MB.");
-  const buf = Buffer.from(await file.arrayBuffer());
-  // Magic-number validation so the declared type matches the content.
-  if (isImage) {
-    const sig = buf.subarray(0, 12).toString("hex");
-    const okSig = sig.startsWith("89504e47") || sig.startsWith("ffd8ff") || sig.startsWith("47494638") || (sig.startsWith("52494646") && buf.subarray(8, 12).toString() === "WEBP");
-    if (!okSig) throw bad("The image file content does not match its type.");
-  }
-  if (type === "application/pdf" && buf.subarray(0, 4).toString() !== "%PDF") throw bad("The PDF file is not valid.");
+  const name = attachmentName(file.name);
+  const type = attachmentType(name, file.type);
+  const image = isImageType(type);
+  const text = isTextType(type);
+  if (!text && !image && type !== "application/pdf") throw bad("Supported: PNG, JPEG, WebP, GIF, PDF and UTF-8 text or code files.");
+  if (file.size > (image ? BUILDER_IMAGE_BYTE_LIMIT : BUILDER_DOCUMENT_BYTE_LIMIT)) throw bad(image ? "Images must be 3 MB or less." : "Documents must be 1 MB or less.");
+  const bytes = Buffer.from(await file.arrayBuffer());
+  if (!validAttachmentBytes(bytes, type)) throw bad("The uploaded file is empty, not UTF-8, or does not match its declared format.");
   const key = `${u.id}/${randomToken(12)}`;
-  await getStore("kikoa-uploads").set(key, new Blob([new Uint8Array(buf)]), { metadata: { name: file.name.slice(0, 120), type, size: file.size } });
-  return ok(c, { key, name: file.name, type, size: file.size, kind: isImage ? "image" : isText ? "text" : "pdf" }, 201);
+  await getStore("kikoa-uploads").set(key, new Blob([new Uint8Array(bytes)]), { metadata: { name, type, size: file.size } });
+  return ok(c, { key, name, type, size: file.size, kind: image ? "image" : text ? "text" : "pdf" }, 201);
 });
-
-async function resolveReferences(userId: string, refs: { key?: string; url?: string }[]) {
-  const store = getStore("kikoa-uploads");
-  const references: { name: string; text?: string; note?: string }[] = [];
-  const images: { mediaType: string; base64: string }[] = [];
-  for (const r of refs.slice(0, 6)) {
-    if (r.key) {
-      if (!r.key.startsWith(`${userId}/`)) throw forbidden();
-      const res = await store.getWithMetadata(r.key, { type: "arrayBuffer" });
-      if (!res) continue;
-      const meta: any = res.metadata;
-      const buf = Buffer.from(res.data as ArrayBuffer);
-      if (IMAGE_TYPES.includes(meta.type)) images.push({ mediaType: meta.type, base64: buf.toString("base64") });
-      else if (meta.type === "application/pdf") references.push({ name: meta.name, note: "PDF attached (text extraction is not supported yet; summarise key points in the description)." });
-      else references.push({ name: meta.name, text: meta.type === "text/html" ? htmlToText(buf.toString("utf8")) : buf.toString("utf8").slice(0, 20000) });
-    } else if (r.url) {
-      const page = await fetchPublicText(r.url, 300_000);
-      references.push({ name: page.url, text: (page.contentType.includes("html") ? htmlToText(page.text) : page.text).slice(0, 12000) });
-    }
-  }
-  return { references, images };
-}
 
 /* ---------------------------------------------------------------- projects */
 
@@ -140,22 +121,23 @@ projectRoutes.get("/projects", async (c) => {
 
 const NewProject = z.object({
   name: z.string().trim().min(2).max(80),
-  idea: z.string().trim().min(20, "Describe the idea in at least 20 characters.").max(8000),
+  idea: z.string().trim().min(20, "Describe the idea in at least 20 characters.").max(BUILDER_PROMPT_LIMIT),
   projectType: z.string().max(60).optional(),
   orgId: z.string().uuid().optional(),
   entryId: z.string().uuid().optional(),
   entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline"]).optional(),
   entryMaxCoins: z.number().int().nonnegative().max(100000).optional(),
-  references: z.array(z.object({ key: z.string().max(200).optional(), url: z.string().url().max(500).optional() })).max(6).default([]),
+  references: ReferenceInput,
 });
 
 projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (c) => {
   const u = userOf(c);
   const input = await body(c, NewProject);
   const pricing = await getSetting("ai.pricing");
+  const attachments = await resolveReferences(u.id, input.references);
   // Stable, tenant-scoped ID: retries cannot create a second project or use a different account's draft.
   const entryHash = input.entryId ? createHash("sha256").update(JSON.stringify([u.id, input.entryId])).digest("hex") : null;
-  const entryProjectId = entryHash?.replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5");
+  const entryProjectId = entryHash ? stableUuid(entryHash) : null;
   const key = entryProjectId ? `entry-${entryProjectId}` : idem(c);
   const { project, spec } = await asUser(u.id, async (tx) => {
     if (entryProjectId) {
@@ -180,20 +162,12 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     }).returning();
     const [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
     await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.idea });
-    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null, entryTemplate: input.entryTemplate ?? null, entryMaxCoins: input.entryMaxCoins ?? null } }).returning();
+    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null, entryTemplate: input.entryTemplate ?? null, entryMaxCoins: input.entryMaxCoins ?? null, references: attachments.references, attachmentKeys: attachments.mediaKeys, imageCount: attachments.images.length, documentCount: attachments.documents.length } }).returning();
     return { project, spec };
   });
   if (entryProjectId) {
     const [existingJob] = await asUser(u.id, (tx) => tx.select().from(jobRuns).where(and(eq(jobRuns.projectId, entryProjectId), eq(jobRuns.idempotencyKey, key!))));
     if (existingJob) return ok(c, { project, jobId: existingJob.id }, 200);
-  }
-  try {
-    if (input.references.length) {
-    const refs = await resolveReferences(u.id, input.references);
-    await asSystem((tx) => tx.update(projectSpecs).set({ brief: { ...(spec.brief as object), references: refs.references, images: refs.images } }).where(eq(projectSpecs.id, spec.id)));
-    }
-  } catch (e) {
-    await asSystem((tx) => tx.update(projects).set({ statusDetail: `Reference skipped: ${(e as Error).message}` }).where(eq(projects.id, project.id)));
   }
   const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "plan", input: { specId: spec.id, ...(entryProjectId ? { entryOrigin: origin(c), planPrice: pricing.plan } : {}) }, idempotencyKey: key, coins: pricing.plan, reason: `Plan: ${project.name}`, origin: origin(c) })
     .catch(async (e) => {
@@ -225,8 +199,9 @@ projectRoutes.get("/projects/:id", async (c) => {
     const activeJob = jobs.find((j: any) => ["queued", "running"].includes(j.status)) ?? null;
     const jobTasks = activeJob ?? jobs.find((j: any) => j.kind === "build")
       ? await tx.select().from(tasks).where(eq(tasks.jobId, (activeJob ?? jobs.find((j: any) => j.kind === "build")).id)).orderBy(asc(tasks.seq)) : [];
-    const spec2 = spec ? { ...spec, brief: { ...(spec.brief as any), images: undefined, imageCount: ((spec.brief as any).images ?? []).length } } : null;
-    return { project, access: level, spec: spec2, jobs, activeJob, tasks: jobTasks, files, versions, latestTest: latestTest ?? null, databases: dbs, profile: profileById(project.techProfile) };
+    const spec2 = spec ? { ...spec, brief: { ...(spec.brief as any), images: undefined, documents: undefined, attachmentKeys: undefined,
+      imageCount: (spec.brief as any).imageCount ?? ((spec.brief as any).images ?? []).length } } : null;
+    return { project, access: level, spec: spec2, jobs: jobs.map(publicJob), activeJob: activeJob ? publicJob(activeJob) : null, tasks: jobTasks, files, versions, latestTest: latestTest ?? null, databases: dbs, profile: profileById(project.techProfile) };
   });
   return ok(c, data);
 });
@@ -262,13 +237,15 @@ projectRoutes.delete("/projects/:id", async (c) => {
 
 projectRoutes.post("/projects/:id/plan", rateLimit("ai", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ idea: z.string().trim().min(20).max(8000), projectType: z.string().max(60).optional() }));
+  const input = await body(c, z.object({ idea: z.string().trim().min(20).max(BUILDER_PROMPT_LIMIT), projectType: z.string().max(60).optional(), references: ReferenceInput }));
   const pricing = await getSetting("ai.pricing");
+  await asUser(u.id, tx => projectFor(tx, u.id, c.req.param("id"), "write"));
+  const attachments = await resolveReferences(u.id, input.references);
   const spec = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
     const r: any = await tx.execute(sql`select coalesce(max(version),0)::int v from project_specs where project_id = ${project.id}`);
     await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "draft")));
-    const [s] = await tx.insert(projectSpecs).values({ projectId: project.id, version: Number((r.rows ?? r)[0].v) + 1, brief: { idea: input.idea, projectType: input.projectType ?? null } }).returning();
+    const [s] = await tx.insert(projectSpecs).values({ projectId: project.id, version: Number((r.rows ?? r)[0].v) + 1, brief: { idea: input.idea, projectType: input.projectType ?? null, references: attachments.references, attachmentKeys: attachments.mediaKeys, imageCount: attachments.images.length, documentCount: attachments.documents.length } }).returning();
     return s;
   });
   const { job } = await enqueueJob({ userId: u.id, projectId: spec.projectId, kind: "plan", input: { specId: spec.id }, idempotencyKey: idem(c), coins: pricing.plan, reason: "Re-plan project", origin: origin(c) });
@@ -315,18 +292,31 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
 
 projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ content: z.string().trim().min(3).max(4000) }));
+  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), references: ReferenceInput }));
   const pricing = await getSetting("ai.pricing");
+  const projectId = c.req.param("id");
+  const requestKey = idem(c);
+  const digest = requestKey ? createHash("sha256").update(JSON.stringify([u.id, projectId, requestKey])).digest("hex") : null;
+  const jobKey = digest ? `message-${digest.slice(0, 48)}` : null;
+  const previous = await asUser(u.id, async tx => {
+    await projectFor(tx, u.id, projectId, "write");
+    if (!jobKey) return null;
+    const [job] = await tx.select({ id: jobRuns.id }).from(jobRuns)
+      .where(and(eq(jobRuns.userId, u.id), eq(jobRuns.projectId, projectId), eq(jobRuns.idempotencyKey, jobKey)));
+    return job;
+  });
+  if (previous) return ok(c, { jobId: previous.id }, 202);
+  const attachments = await resolveReferences(u.id, input.references);
   const project = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
     const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
     if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
     let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, project.id)).orderBy(asc(conversations.createdAt)).limit(1);
     if (!conv) [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
-    await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.content });
+    await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId: project.id, role: "user", content: input.content }).onConflictDoNothing();
     return project;
   });
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { message: input.content }, idempotencyKey: idem(c), coins: pricing.modify, reason: `Change: ${input.content.slice(0, 60)}`, origin: origin(c) });
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { message: input.content, references: attachments.references, attachmentKeys: attachments.mediaKeys }, idempotencyKey: jobKey, coins: pricing.modify, reason: `Change: ${input.content.slice(0, 60)}`, origin: origin(c) });
   return ok(c, { jobId: job.id }, 202);
 });
 
@@ -336,7 +326,7 @@ projectRoutes.get("/jobs/:jobId", async (c) => {
     const [j] = await tx.select().from(jobRuns).where(eq(jobRuns.id, c.req.param("jobId")));
     if (!j) throw notFound("Job");
     const t = await tx.select().from(tasks).where(eq(tasks.jobId, j.id)).orderBy(asc(tasks.seq));
-    return { ...j, tasks: t };
+    return { ...publicJob(j), tasks: t };
   });
   return ok(c, job);
 });
