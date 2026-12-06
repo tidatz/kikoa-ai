@@ -1,3 +1,4 @@
+import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
 import { projectDbModule, readBrowserDatabase } from "./infra/project-db-config.ts";
 import { and, eq, ne, desc, asc, sql } from "drizzle-orm";
@@ -143,7 +144,7 @@ async function runDeploy(job: JobRow) {
     }
   } else if (dep.status === "awaiting_approval" || dep.status === "approved") {
     const [ap] = await asSystem((tx) => tx.select().from(approvals).where(eq(approvals.id, dep.approvalId)));
-    if (!ap || ap.status !== "approved" || ap.payloadHash !== sha256(JSON.stringify({ deploymentId: dep.id, versionId: dep.versionId, provider: dep.provider }))) {
+    if (!ap || ap.status !== "approved" || ap.payloadHash !== sha256(JSON.stringify(deploymentApprovalPayload(dep)))) {
       return fail("Production approval is missing or does not match this deployment.");
     }
     await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(eq(approvals.id, ap.id)));
@@ -160,12 +161,14 @@ async function runDeploy(job: JobRow) {
       const artifact = await buildArtifact(job, project, files, production);
       await deployLog(dep.id, `Artifact ready: ${Object.keys(artifact).length} files`);
       const settings: any = project.settings ?? {};
+      const target = dep.providerSiteId && (dep.provider === "vercel" || dep.provider === "netlify")
+        ? await confirmProviderResource(await connectorCredential(dep.userId, dep.provider), dep.provider, dep.providerSiteId) : null;
       const r = dep.provider === "netlify"
-        ? await deployToNetlify(dep.userId, { siteId: settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
-        : await deployToVercel(dep.userId, { projectName: `kikoa-${project.slug}`.slice(0, 90), artifact, production });
+        ? await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
+        : await deployToVercel(dep.userId, { projectName: target?.name ?? `kikoa-${project.slug}`.slice(0, 90), projectId: target?.id, artifact, production });
       for (const l of r.logs) await deployLog(dep.id, l);
       url = r.url; siteId = r.providerSiteId; deployId = r.providerDeployId;
-      if (dep.provider === "netlify" && siteId && settings.netlifySiteId !== siteId) {
+      if (dep.provider === "netlify" && !target && siteId && settings.netlifySiteId !== siteId) {
         await asSystem((tx) => tx.update(projects).set({ settings: { ...settings, netlifySiteId: siteId } }).where(eq(projects.id, project.id)));
       }
     }

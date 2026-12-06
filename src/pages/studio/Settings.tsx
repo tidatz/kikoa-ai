@@ -5,6 +5,12 @@ import { Button, Card, Input, Label, Modal, Notice, SectionTitle, Select, Status
 import { api, fmtDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 
+const SECRET_SETTINGS: Record<string, string> = {
+  github: "https://github.com/settings/personal-access-tokens",
+  netlify: "https://app.netlify.com/user/applications",
+  vercel: "https://vercel.com/account/tokens",
+  supabase: "https://supabase.com/dashboard/account/tokens",
+};
 const PROVIDERS = [
   { id: "supabase", name: "Supabase", use: "Create and manage project databases.", fields: [["token", "Personal access token (sbp_…)"]], help: "supabase.com → Account → Access Tokens." },
   { id: "cloudflare", name: "Cloudflare DNS", use: "Apply DNS records for your domains after you review them.", fields: [["token", "API token"]], help: "Create a token with only Zone · DNS · Edit (and Zone · Read) for the specific zone. Do not use the Global API Key." },
@@ -54,7 +60,8 @@ function Account() {
 
 function Integrations() {
   const { data, reload } = useApi<any[]>("/integrations");
-  const [open, setOpen] = useState<any>(null);
+  const [params] = useSearchParams();
+  const [open, setOpen] = useState<any>(() => PROVIDERS.find(p => p.id === params.get("connect")) ?? null);
   const toast = useToast();
   return (
     <div className="space-y-3">
@@ -72,7 +79,7 @@ function Integrations() {
           </Card>
         );
       })}
-      <ConnectModal provider={open} onClose={() => setOpen(null)} onDone={() => { setOpen(null); reload(); }} />
+      <ConnectModal key={open?.id ?? "closed"} provider={open} onClose={() => setOpen(null)} onDone={() => { setOpen(null); reload(); }} />
     </div>
   );
 }
@@ -89,6 +96,7 @@ function ConnectModal({ provider, onClose, onDone }: any) {
           catch (err) { toast("bad", (err as Error).message); } finally { setBusy(false); }
         }}>
           <p className="text-[13px] text-muted">{provider.help}</p>
+          {SECRET_SETTINGS[provider.id] && <a href={SECRET_SETTINGS[provider.id]} target="_blank" rel="noopener noreferrer" className="text-[13px] text-cyan underline">Open provider token settings ↗</a>}
           {provider.fields.map(([k, l]: string[]) => <label key={k} className="block"><Label>{l}</Label><Input type={k === "token" ? "password" : "text"} autoComplete="off" required={!l.includes("optional")} value={vals[k] ?? ""} onChange={(e) => setVals({ ...vals, [k]: e.target.value })} /></label>)}
           <Button type="submit" loading={busy} className="w-full">Verify & save</Button>
         </form>

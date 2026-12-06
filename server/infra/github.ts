@@ -25,8 +25,10 @@ export async function syncToGitHub(userId: string, opts: { repo: string; files: 
   const branch = repo.default_branch ?? "main";
   const ref = await gh(`/repos/${owner}/${name}/git/ref/heads/${branch}`, {}, true);
   const parent = ref?.object?.sha ?? null;
+  if (opts.createPrivate && repo.private !== true) throw providerError("GitHub", 403, "Choose a private repository to sync your project.");
+  const base = parent ? (await gh(`/repos/${owner}/${name}/git/commits/${parent}`)).tree.sha : undefined;
   const tree = await gh(`/repos/${owner}/${name}/git/trees`, {
-    method: "POST", body: JSON.stringify({ tree: Object.entries(opts.files).map(([path, content]) => ({ path, mode: "100644", type: "blob", content })) }),
+    method: "POST", body: JSON.stringify({ base_tree: base, tree: Object.entries(opts.files).map(([path, content]) => ({ path, mode: "100644", type: "blob", content })) }),
   });
   const commit = await gh(`/repos/${owner}/${name}/git/commits`, { method: "POST", body: JSON.stringify({ message: opts.message, tree: tree.sha, parents: parent ? [parent] : [] }) });
   if (parent) await gh(`/repos/${owner}/${name}/git/refs/heads/${branch}`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha, force: false }) });

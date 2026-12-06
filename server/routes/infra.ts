@@ -1,3 +1,4 @@
+import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "../infra/project-connectors.ts";
 import { Hono } from "hono";
 import { z } from "zod";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -69,7 +70,17 @@ infraRoutes.get("/projects/:id/deployments", async (c) => {
 
 infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ provider: z.enum(["kikoa", "netlify", "vercel"]), environment: z.enum(["preview", "production"]), versionId: z.string().uuid().optional() }));
+  const input = await body(c, z.object({ provider: z.enum(["kikoa", "netlify", "vercel"]), environment: z.enum(["preview", "production"]), versionId: z.string().uuid().optional(), targetId: z.string().max(160).optional() }));
+  const targetProvider = input.provider;
+  if (input.targetId) {
+    if (targetProvider === "kikoa") throw bad("KIKOA Hosting does not accept an external destination.");
+    await asUser(u.id, async (tx) => {
+      await projectFor(tx, u.id, c.req.param("id"), "write");
+      if (!hasFeature(await entitlements(tx, u.id), "deployments")) throw payment("External deployment providers are included from the Starter package.");
+    });
+  }
+  const target = input.targetId && targetProvider !== "kikoa"
+    ? await confirmProviderResource(await connectorCredential(u.id, targetProvider), targetProvider, input.targetId) : null;
   const dep = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
     const ent = await entitlements(tx, u.id);
@@ -83,11 +94,11 @@ infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), a
       ? (await tx.select().from(projectVersions).where(and(eq(projectVersions.id, input.versionId), eq(projectVersions.projectId, project.id))))[0]
       : await latestVersion(tx, project.id);
     if (!version) throw bad("Build the project first; there is no checkpoint to deploy.");
-    const [d] = await tx.insert(deployments).values({ projectId: project.id, userId: u.id, versionId: version.id, provider: input.provider, environment: input.environment, status: "checking",
+    const [d] = await tx.insert(deployments).values({ projectId: project.id, userId: u.id, versionId: version.id, provider: input.provider, environment: input.environment, status: "checking", providerSiteId: target?.id,
       logs: [`${new Date().toISOString()} Deployment requested for checkpoint #${version.number}`] }).returning();
     if (input.environment === "production") {
       const ap = await asSystem((stx) => createApproval(stx, { userId: u.id, projectId: project.id, kind: "production_deploy",
-        summary: `Publish "${project.name}" checkpoint #${version.number} to production on ${input.provider}`, payload: { deploymentId: d.id, versionId: version.id, provider: input.provider } }));
+        summary: `Publish "${project.name}" checkpoint #${version.number} to production on ${input.provider}${target ? ` → ${target.name} (${target.id})` : ""}`, payload: deploymentApprovalPayload(d) }));
       await tx.update(deployments).set({ approvalId: ap.id }).where(eq(deployments.id, d.id));
     }
     return d;
@@ -136,7 +147,14 @@ infraRoutes.post("/approvals/:id/decide", async (c) => {
     if (new Date(a.expiresAt) < new Date()) throw conflict("This approval expired. Start the action again.");
     return a;
   });
-  await asSystem((tx) => tx.update(approvals).set({ status: input.decision === "approve" ? "approved" : "rejected", decidedAt: new Date() }).where(eq(approvals.id, ap.id)));
+  if (ap.kind === "production_deploy" && input.decision === "approve") {
+    const [d] = await asUser(u.id, (tx) => tx.select({ status: deployments.status }).from(deployments)
+      .where(and(eq(deployments.id, (ap.payload as any).deploymentId), eq(deployments.userId, u.id))));
+    if (d?.status !== "awaiting_approval") throw conflict("Wait for the deployment checks to complete before approving.");
+  }
+  const [decided] = await asSystem((tx) => tx.update(approvals).set({ status: input.decision === "approve" ? "approved" : "rejected", decidedAt: new Date() })
+    .where(and(eq(approvals.id, ap.id), eq(approvals.status, "pending"))).returning({ id: approvals.id }));
+  if (!decided) throw conflict("This approval was already decided.");
   await audit({ actorId: u.id, action: `approval.${input.decision}`, targetType: "approval", targetId: ap.id, metadata: { kind: ap.kind } });
   const p: any = ap.payload;
   if (input.decision === "reject") {
@@ -178,10 +196,18 @@ infraRoutes.post("/projects/:id/databases", async (c) => {
     environment: z.enum(["development", "production"]), mode: z.enum(["create", "existing"]),
     organizationId: z.string().max(100).optional(), region: z.string().regex(/^[a-z]{2}-[a-z]+-\d$/).optional(), projectRef: z.string().regex(/^[a-z0-9]{20}$/).optional(),
   }));
+  if (input.mode === "existing" && input.projectRef) {
+    await asUser(u.id, async (tx) => {
+      await projectFor(tx, u.id, c.req.param("id"), "admin");
+      if (!hasFeature(await entitlements(tx, u.id), "database")) throw payment("Database integration is included from the Starter package.");
+    });
+    await confirmProviderResource(await connectorCredential(u.id, "supabase"), "supabase", input.projectRef);
+  }
   const res = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "admin");
     const ent = await entitlements(tx, u.id);
     if (!hasFeature(ent, "database")) throw payment("Database integration is included from the Starter package.");
+    if (input.mode === "existing" && !input.projectRef) throw bad("Choose the Supabase project.");
     const [exists] = await tx.select().from(databases).where(and(eq(databases.projectId, project.id), eq(databases.environment, input.environment)));
     if (exists) throw conflict(`A ${input.environment} database already exists for this project.`);
     const [db] = await tx.insert(databases).values({ projectId: project.id, environment: input.environment, name: `kikoa-${project.slug}-${input.environment === "production" ? "prod" : "dev"}`.slice(0, 60),
@@ -202,7 +228,12 @@ infraRoutes.post("/projects/:id/databases", async (c) => {
       throw e;
     }
   }
-  return ok(c, res, 201);
+  if (input.mode === "existing") {
+    const [active] = await asUser(u.id, (tx) => tx.select({ id: databases.id, status: databases.status, projectId: databases.projectId, environment: databases.environment })
+      .from(databases).where(eq(databases.id, res.database.id)));
+    return ok(c, { database: active, approvalId: null }, 201);
+  }
+  return ok(c, { database: { id: res.database.id, status: res.database.status }, approvalId: res.approvalId }, 201);
 });
 
 async function dbFor(userId: string, id: string, need: "read" | "write" | "admin" = "read") {
