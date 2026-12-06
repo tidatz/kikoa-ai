@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Coins, FileText, Image as ImageIcon, LayoutTempl
 import { Button, Input, Label, Notice, Select, useApi, useToast } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
+import { COIN_TOP_UP_PATH } from "../../lib/coin-top-up";
 import { TEMPLATES } from "../../lib/templates";
 import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT, BUILDER_UPLOAD_ACCEPT, BUILDER_IMAGE_LIMIT, BUILDER_PDF_LIMIT, BUILDER_MEDIA_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_DOCUMENT_BYTE_LIMIT } from "../../lib/attachment-limits";
 const TEXT_SCAFFOLD = "Goal and audience:\n\nPages or screens:\n\nWhat visitors should be able to do:\n\nVisual direction and examples:\n\nAnything to leave out:\n";
@@ -183,7 +184,7 @@ export function StudioComposer({ template }: { template?: Template }) {
       </div>
       {pricingError && <div className="mt-2"><button className="studio-text-link" type="button" onClick={() => reloadPricing()}>Retry price lookup</button></div>}
       {!me && <div className="mt-2"><button className="studio-text-link" type="button" onClick={() => { void refresh().catch(() => {}); }}>Refresh account balance</button></div>}
-      {me && cost != null && me.balance < cost && <p className="mt-2 text-[13px] text-warn">Not enough Coins. <Link className="studio-text-link" to="/pricing">View Pricing</Link></p>}
+      {me && cost != null && me.balance < cost && <p className="mt-2 text-[13px] text-warn">Not enough Coins. <Link className="studio-text-link" to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
     </form>
   );
 }

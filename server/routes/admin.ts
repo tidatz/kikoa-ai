@@ -108,21 +108,17 @@ adminRoutes.get("/plans", async (c) => ok(c, await asSystem((tx) => tx.select().
 const PlanInput = z.object({
   name: z.string().min(2).max(40), priceTzs: z.number().int().min(0).max(100_000_000),
   initialCredits: z.number().int().min(0).max(1_000_000), monthlyCredits: z.number().int().min(0).max(10_000_000).nullable(),
-  dailyCap: z.number().int().min(0).max(1_000_000).nullable(), maxProjects: z.number().int().min(0).max(100000).nullable(),
+  dailyCap: z.number().int().min(0).max(1_000_000).nullable().optional(), maxProjects: z.number().int().min(0).max(100000).nullable(),
   maxConcurrentRuns: z.number().int().min(1).max(50), maxSandboxMinutes: z.number().int().min(0).max(10000), maxStorageMb: z.number().int().min(1).max(1_000_000),
   maxTeamMembers: z.number().int().min(1).max(1000), features: z.array(z.string().max(40)).max(30),
-  renewalBehavior: z.enum(["rollover", "reset"]), graceDays: z.number().int().min(0).max(60), isActive: z.boolean(), sort: z.number().int().min(0).max(100),
+  renewalBehavior: z.enum(["rollover", "reset"]).optional(), graceDays: z.number().int().min(0).max(60), isActive: z.boolean(), sort: z.number().int().min(0).max(100),
 });
 
 adminRoutes.put("/plans/:id", requireSuperAdmin, async (c) => {
   const id = c.req.param("id");
   if (!/^[a-z0-9_-]{2,30}$/.test(id)) throw bad("Plan id must be lowercase letters, digits, - or _.");
-  const input = await body(c, PlanInput);
+  const input = { ...await body(c, PlanInput), dailyCap: null, renewalBehavior: "rollover" };
   const plans = await asSystem((tx) => tx.select().from(subscriptionPlans));
-  const next = { ...Object.fromEntries(plans.map((p: any) => [p.id, p])), [id]: { id, ...input } } as any;
-  // Fair-use rule enforced on save: Unlimited daily ceiling ≤ Starter daily ceiling.
-  const s = next.starter?.dailyCap, un = next.unlimited?.dailyCap;
-  if (s != null && un != null && un > s) throw bad(`Unlimited's daily ceiling (${un}) cannot exceed Starter's (${s}).`);
   if (id === "free" && input.priceTzs !== 0) throw bad("The Free package must stay free.");
   const before = plans.find((p: any) => p.id === id);
   await asSystem((tx) => tx.insert(subscriptionPlans).values({ id, ...input }).onConflictDoUpdate({ target: subscriptionPlans.id, set: { ...input, updatedAt: new Date() } }));

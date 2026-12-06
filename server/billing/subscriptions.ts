@@ -1,5 +1,5 @@
 import { eq, sql } from "drizzle-orm";
-import { payments, subscriptionPlans, subscriptions, coinAccounts } from "../../db/schema.ts";
+import { payments, subscriptionPlans, subscriptions } from "../../db/schema.ts";
 import { asSystem, type Tx } from "../db.ts";
 import { grantCoins } from "./coins.ts";
 import { getPayment, getSession, parseSnippeStatus } from "./snippe.ts";
@@ -15,19 +15,34 @@ export const addBillingMonth = (d: Date) => {
 };
 const FINAL = ["completed", "failed", "voided", "expired"];
 type Payment = typeof payments.$inferSelect;
-type Activation = { userId: string; plan: string; renewing: boolean };
+type AppliedPayment =
+  | { kind: "subscription"; userId: string; plan: string; renewing: boolean }
+  | { kind: "coin_topup"; userId: string; coinQuantity: number };
 
 export async function lockBillingAccount(tx: Tx, userId: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`kikoa.billing:${userId}`}, 0))`);
 }
 
 /**
- * Applies a verified, completed payment to the user's subscription exactly once.
+ * Applies verified, completed payments exactly once, under the same transaction as reconciliation.
  * Renewal of the same active plan extends the period; any other plan starts a new period now.
  */
-async function applyCompletedPayment(tx: Tx, p: Payment): Promise<Activation | null> {
+async function applyCompletedPayment(tx: Tx, p: Payment): Promise<AppliedPayment | null> {
   if (p.status !== "completed" || p.appliedAt) return null;
   await lockBillingAccount(tx, p.userId);
+  if (p.purpose === "coin_topup") {
+    if (p.coinQuantity == null || !Number.isSafeInteger(p.coinQuantity) || p.coinQuantity <= 0 || p.planId != null) {
+      throw new Error("Invalid saved coin top-up.");
+    }
+    await grantCoins(tx, {
+      userId: p.userId, amount: p.coinQuantity, type: "topup_grant", paymentId: p.id,
+      reason: "Purchased AI Coins", idempotencyKey: `topup_grant:${p.id}`,
+    });
+    const now = new Date();
+    await tx.update(payments).set({ appliedAt: now, updatedAt: now }).where(eq(payments.id, p.id));
+    return { kind: "coin_topup", userId: p.userId, coinQuantity: p.coinQuantity };
+  }
+  if (!p.planId) throw new Error("Payment plan no longer exists.");
   const [plan] = await tx.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, p.planId));
   // The already-verified amount is the checkout price snapshot. Later price edits must not
   // strand a paid order; entitlement details are read from KIKOA's saved plan.
@@ -44,12 +59,7 @@ async function applyCompletedPayment(tx: Tx, p: Payment): Promise<Activation | n
   } else {
     await tx.insert(subscriptions).values({ userId: p.userId, planId: plan.id, status: "active", currentPeriodStart: now, currentPeriodEnd: end });
   }
-  if (plan.renewalBehavior === "reset") {
-    const [acct] = await tx.select().from(coinAccounts).where(eq(coinAccounts.userId, p.userId)).for("update");
-    if (acct && acct.balance > 0) {
-      await grantCoins(tx, { userId: p.userId, amount: -acct.balance, type: "expire", reason: `Unused balance reset on ${plan.name} renewal`, idempotencyKey: `expire:${p.id}` });
-    }
-  }
+  // Unused balances, including all purchased coins, carry forward on every renewal.
   if (plan.monthlyCredits && plan.monthlyCredits > 0) {
     await grantCoins(tx, {
       userId: p.userId, amount: plan.monthlyCredits, type: "monthly_grant", paymentId: p.id,
@@ -57,7 +67,7 @@ async function applyCompletedPayment(tx: Tx, p: Payment): Promise<Activation | n
     });
   }
   await tx.update(payments).set({ appliedAt: now, updatedAt: now }).where(eq(payments.id, p.id));
-  return { userId: p.userId, plan: plan.id, renewing };
+  return { kind: "subscription", userId: p.userId, plan: plan.id, renewing };
 }
 
 /** Re-read the specific provider record, then serialize its DB state and entitlement update. */
@@ -71,7 +81,11 @@ export async function confirmPaymentWithProvider(paymentId: string, callbackRefe
   const data = await (p.method === "checkout" ? getSession(reference) : getPayment(reference));
   // If the creation response was lost, only this payment's signed callback may supply the
   // missing reference. Compare provider metadata too when it is returned by the API.
-  if (!p.providerReference && (data.metadata?.kikoa_payment_id != null && data.metadata.kikoa_payment_id !== p.id)) return undefined;
+  const metadataId = data.metadata?.kikoa_payment_id;
+  if (metadataId != null && metadataId !== p.id) return undefined;
+  // A top-up callback that arrives before the creation response must prove the association
+  // through the provider's saved KIKOA metadata; a supplied reference alone is insufficient.
+  if (p.purpose === "coin_topup" && !p.providerReference && metadataId !== p.id) return undefined;
   const { status, channel } = parseSnippeStatus(data, { method: p.method, reference, amount: p.amount, currency: p.currency });
   const { fresh, activation } = await asSystem(async (tx) => {
     const [current] = await tx.select().from(payments).where(eq(payments.id, p.id)).for("update") as Payment[];
@@ -87,7 +101,11 @@ export async function confirmPaymentWithProvider(paymentId: string, callbackRefe
     const [fresh] = await tx.select().from(payments).where(eq(payments.id, current.id)) as Payment[];
     return { fresh, activation };
   });
-  if (activation) await audit({ actorId: activation.userId, action: "subscription.activated", targetType: "payment", targetId: paymentId, metadata: { plan: activation.plan, renewing: activation.renewing } });
+  if (activation?.kind === "subscription") {
+    await audit({ actorId: activation.userId, action: "subscription.activated", targetType: "payment", targetId: paymentId, metadata: { plan: activation.plan, renewing: activation.renewing } });
+  } else if (activation?.kind === "coin_topup") {
+    await audit({ actorId: activation.userId, action: "credits.purchased", targetType: "payment", targetId: paymentId, metadata: { coinQuantity: activation.coinQuantity } });
+  }
   return fresh;
 }
 

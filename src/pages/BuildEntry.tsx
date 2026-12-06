@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, ArrowUp, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
+import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import { api } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
@@ -191,7 +192,7 @@ function BuildScreen() {
         <details className="k-entry-menu" ref={menuRef}><summary aria-label="Open workspace menu"><Menu size={21} /></summary>
           <nav aria-label="Workspace menu" onClick={() => { if (menuRef.current) menuRef.current.open = false; }}>
             <Link to="#recent">Recent projects</Link><Link to="/app/databases">Databases</Link><Link to="/app/domains">Domains</Link>
-            <Link to="/app/settings?tab=integrations">Connectors</Link><Link to="/app/deployments">Deployments</Link><Link to="/app/billing">Billing & usage</Link>
+            <Link to="/app/settings?tab=integrations">Connectors</Link><Link to="/app/deployments">Deployments</Link><Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link><Link to="/app/billing">Billing & usage</Link>
             <Link to="/app/settings">Settings</Link>{(me?.user.role === "admin" || me?.user.role === "super_admin") && <Link to="/app/admin">Admin</Link>}
             <button type="button" onClick={async () => { await logout(); nav("/", { replace: true }); }}>Sign out</button>
           </nav>

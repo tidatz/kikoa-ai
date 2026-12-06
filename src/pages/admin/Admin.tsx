@@ -82,7 +82,7 @@ function UserDetail({ id, sa, onClose }: { id: string | null; sa: boolean; onClo
             <Input className="w-28 h-8" type="number" placeholder="± coins" value={amount} onChange={(e) => setAmount(e.target.value)} required /><Input className="flex-1 h-8" placeholder="Reason (logged)" value={reason} onChange={(e) => setReason(e.target.value)} required minLength={5} /><Button size="sm" type="submit">Adjust coins</Button></form>}
           <div><p className="font-medium mb-1">Coin ledger</p><div className="max-h-48 overflow-y-auto text-[13px]">{data.ledger.map((x: any) => <p key={x.id} className="flex justify-between gap-2 py-0.5"><span className="text-muted">{fmtDate(x.createdAt)} · {x.type} · {x.reason}</span><span className="font-mono">{x.amount > 0 ? "+" : ""}{x.amount} → {x.balanceAfter}</span></p>)}</div></div>
           <div><p className="font-medium mb-1">AI usage</p><div className="max-h-40 overflow-y-auto text-[13px]">{data.usage.length === 0 ? <p className="text-muted">None</p> : data.usage.map((x: any) => <p key={x.id} className="py-0.5 text-muted">{fmtDate(x.createdAt)} · {x.routeKey} · {x.model} · {x.inputTokens}/{x.outputTokens} tokens</p>)}</div></div>
-          <div><p className="font-medium mb-1">Payments</p>{data.payments.map((x: any) => <p key={x.id} className="text-[13px] py-0.5">{fmtDate(x.createdAt)} · {x.planId} · {tzs(x.amount)} · <StatusBadge status={x.status} /></p>)}</div>
+          <div><p className="font-medium mb-1">Payments</p>{data.payments.map((x: any) => <p key={x.id} className="text-[13px] py-0.5">{fmtDate(x.createdAt)} · {x.coinQuantity ? `${x.coinQuantity} AI Coins` : x.planId} · {tzs(x.amount)} · <StatusBadge status={x.status} /></p>)}</div>
           <div><p className="font-medium mb-1">Projects</p>{data.projects.map((x: any) => <p key={x.id} className="text-[13px]">{x.name} · <StatusBadge status={x.status} /></p>)}</div>
         </div>
       )}
@@ -98,36 +98,35 @@ function Plans({ sa }: { sa: boolean }) {
   const numOrNull = (v: any) => (v === "" || v == null ? null : Number(v));
   return (
     <div>
-      <Notice tone="warn">Paid packages cannot be purchased until their monthly AI Coin allowance and daily ceiling are set. Unlimited's daily ceiling is capped at Starter's (enforced on save and at runtime).</Notice>
+      <Notice tone="warn">Set the monthly AI Coin grant before making a paid package purchasable. Grants add to the balance; they do not cap Coin spending.</Notice>
       <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3 mt-3">
         {(data ?? []).map((p) => (
           <Card key={p.id} className="p-4 text-sm">
             <div className="flex justify-between"><p className="font-semibold">{p.name} <span className="text-subtle font-mono text-[12px]">{p.id}</span></p>{!p.isActive && <StatusBadge status="disconnected" />}</div>
             <p className="mt-1">{tzs(p.priceTzs)} / month</p>
-            <p className="text-muted mt-2">Monthly coins: {p.monthlyCredits ?? "not set"} · Daily ceiling: {p.dailyCap ?? "not set"} · Initial: {p.initialCredits}</p>
-            <p className="text-muted">Projects {p.maxProjects ?? "∞"} · Runs {p.maxConcurrentRuns} · Sandbox {p.maxSandboxMinutes} min · Storage {p.maxStorageMb} MB · Team {p.maxTeamMembers} · {p.renewalBehavior} · grace {p.graceDays}d</p>
+            <p className="text-muted mt-2">Monthly Coin grant: {p.monthlyCredits ?? "not set"} · Initial: {p.initialCredits}</p>
+            <p className="text-muted">Projects {p.maxProjects ?? "∞"} · Runs {p.maxConcurrentRuns} · Sandbox {p.maxSandboxMinutes} min · Storage {p.maxStorageMb} MB · Team {p.maxTeamMembers} · grace {p.graceDays}d</p>
             {sa && <Button size="sm" variant="outline" className="mt-3" onClick={() => setEdit({ ...p })}>Edit</Button>}
           </Card>
         ))}
-        {sa && <Card className="p-4 grid place-items-center"><Button variant="ghost" onClick={() => setEdit({ id: "", name: "", priceTzs: 0, initialCredits: 0, monthlyCredits: null, dailyCap: null, maxProjects: 10, maxConcurrentRuns: 1, maxSandboxMinutes: 0, maxStorageMb: 100, maxTeamMembers: 1, features: ["ai_builder", "preview", "kikoa_hosting"], renewalBehavior: "rollover", graceDays: 3, isActive: false, sort: 9, isNew: true })}>+ Create plan</Button></Card>}
+        {sa && <Card className="p-4 grid place-items-center"><Button variant="ghost" onClick={() => setEdit({ id: "", name: "", priceTzs: 0, initialCredits: 0, monthlyCredits: null, maxProjects: 10, maxConcurrentRuns: 1, maxSandboxMinutes: 0, maxStorageMb: 100, maxTeamMembers: 1, features: ["ai_builder", "preview", "kikoa_hosting"], graceDays: 3, isActive: false, sort: 9, isNew: true })}>+ Create plan</Button></Card>}
       </div>
       <Modal open={!!edit} onClose={() => setEdit(null)} title={edit?.isNew ? "Create plan" : `Edit ${edit?.name}`} wide>
         {edit && (
           <form className="grid sm:grid-cols-2 gap-3 text-sm" onSubmit={async (e) => {
             e.preventDefault();
-            const { id, isNew, updatedAt, ...rest } = edit;
+            const { id, isNew, updatedAt, dailyCap: _legacyCap, renewalBehavior: _legacyRenewal, ...rest } = edit;
             try {
-              await api.put(`/admin/plans/${id}`, { ...rest, priceTzs: Number(rest.priceTzs), initialCredits: Number(rest.initialCredits), monthlyCredits: numOrNull(rest.monthlyCredits), dailyCap: numOrNull(rest.dailyCap), maxProjects: numOrNull(rest.maxProjects),
+              await api.put(`/admin/plans/${id}`, { ...rest, priceTzs: Number(rest.priceTzs), initialCredits: Number(rest.initialCredits), monthlyCredits: numOrNull(rest.monthlyCredits), maxProjects: numOrNull(rest.maxProjects),
                 maxConcurrentRuns: Number(rest.maxConcurrentRuns), maxSandboxMinutes: Number(rest.maxSandboxMinutes), maxStorageMb: Number(rest.maxStorageMb), maxTeamMembers: Number(rest.maxTeamMembers), graceDays: Number(rest.graceDays), sort: Number(rest.sort) });
               toast("ok", "Plan saved"); setEdit(null); reload();
             } catch (err) { toast("bad", (err as Error).message); }
           }}>
             {edit.isNew && <label><Label>Plan id</Label><Input required pattern="[a-z0-9_-]{2,30}" value={edit.id} onChange={(e) => setEdit({ ...edit, id: e.target.value })} /></label>}
-            {([["name", "Name", "text"], ["priceTzs", "Price (TZS / month)", "number"], ["initialCredits", "One-time initial coins", "number"], ["monthlyCredits", "Monthly AI Coins", "number"], ["dailyCap", "Daily ceiling (coins)", "number"], ["maxProjects", "Max projects (blank = unlimited)", "number"],
+            {([["name", "Name", "text"], ["priceTzs", "Price (TZS / month)", "number"], ["initialCredits", "One-time initial coins", "number"], ["monthlyCredits", "Monthly AI Coins granted", "number"], ["maxProjects", "Max projects (blank = unlimited)", "number"],
               ["maxConcurrentRuns", "Max concurrent runs", "number"], ["maxSandboxMinutes", "Sandbox minutes per run", "number"], ["maxStorageMb", "Storage (MB)", "number"], ["maxTeamMembers", "Team members", "number"], ["graceDays", "Grace period (days)", "number"], ["sort", "Sort order", "number"]] as const).map(([k, l, t]) => (
               <label key={k}><Label>{l}</Label><Input type={t} value={edit[k] ?? ""} onChange={(e) => setEdit({ ...edit, [k]: e.target.value })} /></label>
             ))}
-            <label><Label>Renewal behaviour</Label><Select value={edit.renewalBehavior} onChange={(e) => setEdit({ ...edit, renewalBehavior: e.target.value })}><option value="rollover">Unused coins roll over</option><option value="reset">Unused coins expire at renewal</option></Select></label>
             <label className="flex items-center gap-2 mt-6"><input type="checkbox" checked={edit.isActive} onChange={(e) => setEdit({ ...edit, isActive: e.target.checked })} className="accent-blue" />Enabled (visible & purchasable)</label>
             <div className="sm:col-span-2"><Label>Features</Label><div className="flex flex-wrap gap-2">{FEATURES.map((f) => (
               <label key={f} className="flex items-center gap-1.5 rounded border border-line px-2 py-1"><input type="checkbox" className="accent-blue" checked={edit.features.includes(f)} onChange={(e) => setEdit({ ...edit, features: e.target.checked ? [...edit.features, f] : edit.features.filter((x: string) => x !== f) })} />{f}</label>))}</div></div>
@@ -147,9 +146,9 @@ function Finance() {
   return (
     <div className="space-y-4">
       <Select className="w-48" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">All payments</option>{["completed", "pending", "failed", "expired", "voided", "created"].map((s) => <option key={s}>{s}</option>)}</Select>
-      <Card className="overflow-x-auto"><table className="w-full text-sm"><thead className="text-left text-subtle text-[12px]"><tr><th className="p-3 font-normal">When</th><th className="font-normal">User</th><th className="font-normal">Plan</th><th className="font-normal">Amount</th><th className="font-normal">Status</th><th className="font-normal">Applied</th><th className="font-normal">Reconciled</th><th className="pr-3"></th></tr></thead>
+      <Card className="overflow-x-auto"><table className="w-full text-sm"><thead className="text-left text-subtle text-[12px]"><tr><th className="p-3 font-normal">When</th><th className="font-normal">User</th><th className="font-normal">Purchase</th><th className="font-normal">Amount</th><th className="font-normal">Status</th><th className="font-normal">Applied</th><th className="font-normal">Reconciled</th><th className="pr-3"></th></tr></thead>
         <tbody>{(data?.payments ?? []).map((p: any) => (
-          <tr key={p.id} className="border-t border-line"><td className="p-3 text-muted whitespace-nowrap">{fmtDate(p.createdAt)}</td><td>{p.email}</td><td>{p.planId} · {p.method}</td><td>{tzs(p.amount)}</td><td><StatusBadge status={p.status} />{p.failureReason && <p className="text-[12px] text-bad">{p.failureReason}</p>}</td>
+          <tr key={p.id} className="border-t border-line"><td className="p-3 text-muted whitespace-nowrap">{fmtDate(p.createdAt)}</td><td>{p.email}</td><td>{p.coinQuantity ? `${p.coinQuantity} AI Coins` : p.planId} · {p.method}</td><td>{tzs(p.amount)}</td><td><StatusBadge status={p.status} />{p.failureReason && <p className="text-[12px] text-bad">{p.failureReason}</p>}</td>
             <td className="text-muted">{p.appliedAt ? fmtDate(p.appliedAt) : "—"}</td><td className="text-muted">{p.reconciledAt ? ago(p.reconciledAt) : "—"}</td>
             <td className="pr-3">{p.providerReference && <Button size="sm" variant="ghost" onClick={async () => { try { await api.post(`/admin/payments/${p.id}/reconcile`); reload(); toast("ok", "Reconciled with Snippe"); } catch (e) { toast("bad", (e as Error).message); } }}>Reconcile</Button>}</td></tr>))}</tbody></table></Card>
       <Card className="p-4"><p className="font-medium mb-2">AI Coin refunds</p>{(data?.coinRefunds ?? []).length === 0 ? <p className="text-sm text-muted">None.</p> : data.coinRefunds.map((r: any) => <p key={r.id} className="text-[13px] text-muted">{fmtDate(r.createdAt)} · +{r.amount} · {r.reason}</p>)}</Card>

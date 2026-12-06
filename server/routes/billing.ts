@@ -2,12 +2,13 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { desc, eq, and, inArray, isNull, sql } from "drizzle-orm";
 import { payments, subscriptionPlans, subscriptions, coinTransactions, webhookEvents, projects } from "../../db/schema.ts";
-import { asSystem, asUser } from "../db.ts";
+import { asSystem, asUser, type Tx } from "../db.ts";
 import { body, ok, bad, conflict, notFound, unavailable, providerError } from "../http.ts";
 import { userOf, type AuthUser } from "../auth.ts";
 import { entitlements, isPlanConfigured } from "../billing/entitlements.ts";
-import { createCheckoutSession, createMobileMoneyPayment, maskPhone, normalizeTzPhone, parseSnippeEvent, snippeCheckoutUrl, snippeConfig, snippeReference, SnippeResponseError, verifySnippeSignature } from "../billing/snippe.ts";
+import { createCheckoutSession, createMobileMoneyPayment, getSession, maskPhone, normalizeTzPhone, parseSnippeEvent, snippeCheckoutUrl, snippeConfig, snippeReference, SnippeResponseError, verifySnippeSignature } from "../billing/snippe.ts";
 import { confirmPaymentWithProvider, lockBillingAccount } from "../billing/subscriptions.ts";
+import { COIN_TOPUP_PRICE_TZS, MAX_COIN_TOPUP_QUANTITY } from "../billing/coin-topup.ts";
 import { randomToken } from "../crypto.ts";
 import { rateLimit } from "../ratelimit.ts";
 import { audit } from "../audit.ts";
@@ -22,8 +23,9 @@ function snippeCallbackOrigin(requestUrl: string) {
   } catch { /* misconfigured */ }
   throw unavailable("Payments require a public HTTPS address for KIKOA.");
 }
-const publicPayment = ({ idempotencyKey: _key, ...payment }: typeof payments.$inferSelect) => ({ ...payment, checkoutUrl: snippeCheckoutUrl(payment.checkoutUrl) });
-const paymentExpiry = (p: typeof payments.$inferSelect) => p.expiresAt?.getTime() ??
+type Payment = typeof payments.$inferSelect;
+const publicPayment = ({ idempotencyKey: _key, ...payment }: Payment) => ({ ...payment, checkoutUrl: snippeCheckoutUrl(payment.checkoutUrl) });
+const paymentExpiry = (p: Payment) => p.expiresAt?.getTime() ??
   p.createdAt.getTime() + (p.method === "checkout" ? 60 : 240) * 60_000;
 function providerExpiry(value: unknown) {
   if (typeof value !== "string") return null;
@@ -41,7 +43,7 @@ billingRoutes.get("/billing", async (c) => {
     const ledger = await tx.select({ t: coinTransactions, projectName: projects.name }).from(coinTransactions)
       .leftJoin(projects, eq(projects.id, coinTransactions.projectId)).where(eq(coinTransactions.userId, u.id)).orderBy(desc(coinTransactions.createdAt)).limit(200);
     const totals: any = await tx.execute(sql`select
-        coalesce(sum(amount) filter (where type in ('initial_grant','monthly_grant') or (type='adjustment' and amount>0)),0)::int as added,
+        coalesce(sum(amount) filter (where type in ('initial_grant','monthly_grant','topup_grant') or (type='adjustment' and amount>0)),0)::int as added,
         coalesce(-sum(amount) filter (where type = 'charge'),0)::int as consumed,
         coalesce(sum(amount) filter (where type = 'refund'),0)::int as refunds,
         coalesce(-sum(amount) filter (where type = 'expire' or (type='adjustment' and amount<0)),0)::int as removed
@@ -52,64 +54,48 @@ billingRoutes.get("/billing", async (c) => {
       entitlements: { plan: ent.plan, state: ent.state, dailyCap: ent.dailyCap, monthlyCap: ent.monthlyCap, subscription: ent.subscription },
       plans: plans.map((p: any) => ({ ...p, configured: isPlanConfigured(p) })), payments: pays.map(publicPayment),
       ledger: ledger.map((r: any) => ({ ...r.t, projectName: r.projectName })), totals: (totals.rows ?? totals)[0], tokens: (tokens.rows ?? tokens)[0],
-      paymentsAvailable: !!cfg.apiKey && !!cfg.webhookSecret,
+      paymentsAvailable: !!cfg.apiKey && !!cfg.webhookSecret, coinTopUpPriceTzs: COIN_TOPUP_PRICE_TZS,
     };
   });
   return ok(c, data);
 });
 
-billingRoutes.post("/billing/checkout", rateLimit("checkout", 6, 60_000), async (c) => {
-  const u = userOf(c);
-  const input = await body(c, z.object({
-    planId: z.string().max(40), method: z.enum(["mobile_money", "checkout"]),
-    phone: z.string().max(20).optional(), firstName: z.string().trim().min(1).max(60).optional(), lastName: z.string().trim().min(1).max(60).optional(),
-  }));
+async function requirePaymentsAvailable() {
   const cfg = await snippeConfig();
   if (!cfg.apiKey || !cfg.webhookSecret) throw unavailable("Payments are not available yet: the Snippe integration has not been configured by KIKOA.");
-  const phone = input.method === "mobile_money" ? normalizeTzPhone(input.phone ?? "") : null;
-  if (input.method === "mobile_money" && !phone) throw bad("Enter a Tanzanian mobile number, e.g. 0712 345 678.");
-  const origin = snippeCallbackOrigin(c.req.url);
-  const reservation = await asSystem(async (tx) => {
-    await lockBillingAccount(tx, u.id);
-    const [plan] = await tx.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, input.planId));
-    if (!plan || !plan.isActive || plan.priceTzs < 500) throw bad("That package cannot be purchased.");
-    if (!isPlanConfigured(plan)) throw bad(`${plan.name} is not open for purchase yet: its usage allowance is still being configured.`);
-    const ent = await entitlements(tx, u.id);
-    if (plan.priceTzs < ent.plan.priceTzs && ent.subscription?.currentPeriodEnd &&
-        new Date(ent.subscription.currentPeriodEnd).getTime() > Date.now()) {
-      throw bad("Your current package is still active. Buy the lower package when this period ends.");
-    }
-    const pending = await tx.select().from(payments).where(and(eq(payments.userId, u.id), inArray(payments.status, ["created", "pending"])));
-    const active = pending.find((p: typeof payments.$inferSelect) => paymentExpiry(p) > Date.now());
-    if (active) {
-      if (active.planId === plan.id && active.method === "checkout" && input.method === "checkout" && snippeCheckoutUrl(active.checkoutUrl)) {
-        return { p: active, plan, isNew: false };
-      }
-      throw conflict("You have a payment in progress. Check Billing and wait for it to complete or expire before trying again.");
-    }
-    const purpose = ent.plan.id === plan.id ? "renewal" : plan.priceTzs > ent.plan.priceTzs ? "upgrade" : "new";
-    const [p] = await tx.insert(payments).values({
-      userId: u.id, planId: plan.id, method: input.method, purpose, amount: plan.priceTzs, currency: "TZS", status: "created",
-      idempotencyKey: `k${randomToken(14)}`, phoneMasked: phone ? maskPhone(phone) : null,
-    }).returning();
-    return { p, plan, isNew: true };
-  });
-  const { p, plan } = reservation;
-  if (!reservation.isNew) return ok(c, publicPayment(p));
-  const key = p.idempotencyKey;
+}
+
+/** Called under the account's payment lock so one active attempt can be reused or blocked safely. */
+async function existingCheckout(tx: Tx, userId: string, matches: (p: Payment) => boolean) {
+  const pending: Payment[] = await tx.select().from(payments).where(and(eq(payments.userId, userId), inArray(payments.status, ["created", "pending"])));
+  const current = pending.filter((p) => paymentExpiry(p) > Date.now());
+  if (!current.length) return null;
+  if (current.length === 1 && current[0].method === "checkout" && matches(current[0]) && snippeCheckoutUrl(current[0].checkoutUrl)) return current[0];
+  throw conflict("You have a payment in progress. Check Billing and wait for it to complete or expire before trying again.");
+}
+
+async function startSnippePayment(
+  p: Payment,
+  u: AuthUser,
+  origin: string,
+  offer: { description: string; phone?: string | null; firstName?: string; lastName?: string },
+) {
   const webhookUrl = `${origin}/api/webhooks/snippe`;
-  const metadata = { kikoa_payment_id: p.id, plan: plan.id };
+  const metadata: Record<string, string> = p.purpose === "coin_topup"
+    ? { kikoa_payment_id: p.id, purchase_type: "coin_topup", coin_quantity: String(p.coinQuantity) }
+    : { kikoa_payment_id: p.id, plan: p.planId! };
+  const common = { amount: p.amount, webhookUrl, metadata, idempotencyKey: p.idempotencyKey };
   try {
-    const r = input.method === "mobile_money" ? await createMobileMoneyPayment({
-      amount: p.amount, phone: phone!, firstname: input.firstName ?? (u.name?.split(" ")[0] || "KIKOA"), lastname: input.lastName ?? (u.name?.split(" ").slice(1).join(" ") || "Customer"),
-      email: u.email, webhookUrl, metadata, idempotencyKey: key,
+    const r = p.method === "mobile_money" ? await createMobileMoneyPayment({
+      ...common, phone: offer.phone!, firstname: offer.firstName ?? (u.name?.split(" ")[0] || "KIKOA"),
+      lastname: offer.lastName ?? (u.name?.split(" ").slice(1).join(" ") || "Customer"), email: u.email,
     }) : await createCheckoutSession({
-      amount: p.amount, description: `KIKOA AI ${plan.name} (1 month)`, redirectUrl: `${origin}/app/billing?payment=${p.id}`, webhookUrl,
-      customer: { name: u.name ?? undefined, email: u.email }, metadata, idempotencyKey: key,
+      ...common, description: offer.description, redirectUrl: `${origin}/app/billing?payment=${p.id}`,
+      customer: { name: u.name ?? undefined, email: u.email },
     });
-    const checkoutUrl = input.method === "checkout" ? snippeCheckoutUrl(r.checkout_url) : null;
-    if (!snippeReference(r.reference) || (input.method === "checkout" && !checkoutUrl)) throw new Error("Invalid payment response.");
-    // A fast signed callback may already have set the status/reference: preserve it.
+    const checkoutUrl = p.method === "checkout" ? snippeCheckoutUrl(r.checkout_url) : null;
+    if (!snippeReference(r.reference) || (p.method === "checkout" && !checkoutUrl)) throw new Error("Invalid payment response.");
+    // A signed callback may already have reconciled the row; never overwrite its status.
     await asSystem(async (tx) => {
       const [current] = await tx.select().from(payments).where(eq(payments.id, p.id)).for("update");
       if (!current || (current.providerReference && current.providerReference !== r.reference)) throw new Error("Unexpected payment reference.");
@@ -120,8 +106,7 @@ billingRoutes.post("/billing/checkout", rateLimit("checkout", 6, 60_000), async 
     });
   } catch (e) {
     const upstream = e instanceof SnippeResponseError ? e.upstreamStatus : null;
-    // A timeout/5xx may still have created a payment. Hold this attempt until reconciliation,
-    // rather than allowing another real charge while the outcome is unknown.
+    // A timeout/5xx may have created a payment. Block another attempt until reconciliation/expiry.
     const rejected = upstream !== null && [400, 401, 403, 404, 422].includes(upstream);
     await asSystem((tx) => tx.update(payments).set({
       status: rejected ? "failed" : "created",
@@ -131,9 +116,69 @@ billingRoutes.post("/billing/checkout", rateLimit("checkout", 6, 60_000), async 
     if (rejected) throw providerError("Snippe", upstream, "Payment request declined by the provider.");
     throw unavailable("Snippe has not confirmed this attempt. Check Billing before trying again.");
   }
-  await audit({ actorId: u.id, action: "payment.created", targetType: "payment", targetId: p.id, metadata: { plan: plan.id, method: input.method, amount: plan.priceTzs } });
+  await audit({ actorId: u.id, action: "payment.created", targetType: "payment", targetId: p.id,
+    metadata: { plan: p.planId, purpose: p.purpose, coinQuantity: p.coinQuantity, method: p.method, amount: p.amount },
+  });
   const [fresh] = await asSystem((tx) => tx.select().from(payments).where(eq(payments.id, p.id)));
-  return ok(c, publicPayment(fresh), 201);
+  return publicPayment(fresh);
+}
+
+billingRoutes.post("/billing/checkout", rateLimit("checkout", 6, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({
+    planId: z.string().max(40), method: z.enum(["mobile_money", "checkout"]),
+    phone: z.string().max(20).optional(), firstName: z.string().trim().min(1).max(60).optional(), lastName: z.string().trim().min(1).max(60).optional(),
+  }));
+  await requirePaymentsAvailable();
+  const phone = input.method === "mobile_money" ? normalizeTzPhone(input.phone ?? "") : null;
+  if (input.method === "mobile_money" && !phone) throw bad("Enter a Tanzanian mobile number, e.g. 0712 345 678.");
+  const origin = snippeCallbackOrigin(c.req.url);
+  const { p, plan, isNew } = await asSystem(async (tx) => {
+    await lockBillingAccount(tx, u.id);
+    const [plan] = await tx.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, input.planId));
+    if (!plan || !plan.isActive || plan.priceTzs < 500) throw bad("That package cannot be purchased.");
+    if (!isPlanConfigured(plan)) throw bad(`${plan.name} is not open for purchase yet: its coin allocation is still being configured.`);
+    const ent = await entitlements(tx, u.id);
+    if (plan.priceTzs < ent.plan.priceTzs && ent.subscription?.currentPeriodEnd &&
+        new Date(ent.subscription.currentPeriodEnd).getTime() > Date.now()) {
+      throw bad("Your current package is still active. Buy the lower package when this period ends.");
+    }
+    const active = await existingCheckout(tx, u.id, (old) => input.method === "checkout" && old.purpose !== "coin_topup" && old.planId === plan.id);
+    if (active) return { p: active, plan, isNew: false };
+    const purpose = ent.plan.id === plan.id ? "renewal" : plan.priceTzs > ent.plan.priceTzs ? "upgrade" : "new";
+    const [p] = await tx.insert(payments).values({
+      userId: u.id, planId: plan.id, method: input.method, purpose, amount: plan.priceTzs, currency: "TZS", status: "created",
+      idempotencyKey: `k${randomToken(14)}`, phoneMasked: phone ? maskPhone(phone) : null,
+    }).returning();
+    return { p, plan, isNew: true };
+  });
+  if (!isNew) return ok(c, publicPayment(p));
+  return ok(c, await startSnippePayment(p, u, origin, {
+    description: `KIKOA AI ${plan.name} (1 month)`, phone, firstName: input.firstName, lastName: input.lastName,
+  }), 201);
+});
+
+billingRoutes.post("/billing/coins/checkout", rateLimit("checkout", 6, 60_000), async (c) => {
+  const u = userOf(c);
+  const { quantity } = await body(c, z.strictObject({
+    quantity: z.number().int().min(1).max(MAX_COIN_TOPUP_QUANTITY),
+    method: z.literal("checkout"),
+  }));
+  await requirePaymentsAvailable();
+  const origin = snippeCallbackOrigin(c.req.url);
+  const amount = quantity * COIN_TOPUP_PRICE_TZS;
+  const { p, isNew } = await asSystem(async (tx) => {
+    await lockBillingAccount(tx, u.id);
+    const active = await existingCheckout(tx, u.id, (old) => old.purpose === "coin_topup" && old.coinQuantity === quantity && old.amount === amount);
+    if (active) return { p: active, isNew: false };
+    const [p] = await tx.insert(payments).values({
+      userId: u.id, purpose: "coin_topup", coinQuantity: quantity, method: "checkout", amount,
+      currency: "TZS", status: "created", idempotencyKey: `k${randomToken(14)}`,
+    }).returning();
+    return { p, isNew: true };
+  });
+  if (!isNew) return ok(c, publicPayment(p));
+  return ok(c, await startSnippePayment(p, u, origin, { description: `KIKOA AI Coin top-up (${quantity})` }), 201);
 });
 
 const lastPoll = new Map<string, number>();
@@ -202,7 +247,7 @@ webhookRoutes.post("/webhooks/snippe", async (c) => {
   const accepted = event;
   const [seen] = await asSystem((tx) => tx.select({ id: webhookEvents.id }).from(webhookEvents).where(eq(webhookEvents.id, accepted.id)));
   if (seen) return c.json({ ok: true, duplicate: true });
-  const payment = await asSystem(async (tx) => {
+  let payment = await asSystem(async (tx) => {
     const matches = and(eq(payments.provider, "snippe"), eq(payments.method, accepted.method));
     const [p] = await tx.select().from(payments).where(and(matches, eq(payments.providerReference, accepted.reference)));
     if (p) return p;
@@ -213,6 +258,24 @@ webhookRoutes.post("/webhooks/snippe", async (c) => {
       eq(payments.status, "created"), isNull(payments.providerReference)));
     return reserved;
   });
+  if (!payment && accepted.method === "checkout" && !accepted.paymentId) {
+    // Hosted completion events need not include metadata. For a lost creation response,
+    // use the merchant-authenticated session's saved KIKOA ID, never a client-supplied ID.
+    try {
+      const session = await getSession(accepted.reference);
+      const savedId = session.metadata?.kikoa_payment_id;
+      if (session.reference === accepted.reference && session.metadata?.purchase_type === "coin_topup" &&
+          typeof savedId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(savedId)) {
+        const [reserved] = await asSystem((tx) => tx.select().from(payments).where(and(
+          eq(payments.id, savedId), eq(payments.provider, "snippe"), eq(payments.method, "checkout"),
+          eq(payments.purpose, "coin_topup"), eq(payments.status, "created"), isNull(payments.providerReference),
+        )));
+        payment = reserved;
+      }
+    } catch {
+      return c.json({ ok: false }, 503);
+    }
+  }
   if (!payment) return c.json({ ok: true, unmatched: true });
   try {
     const p = await confirmPaymentWithProvider(payment.id, accepted.reference);

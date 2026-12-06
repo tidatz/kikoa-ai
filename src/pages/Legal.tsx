@@ -18,7 +18,7 @@ export function Terms() {
     <Doc title="Terms of Service">
       <p>These terms govern your use of KIKOA AI ("KIKOA"), an AI-powered platform for planning, generating, testing and publishing software projects.</p>
       <h2>Your account</h2>
-      <p>You must provide accurate registration details and keep your password secure. You are responsible for activity on your account. We may suspend accounts that abuse the service, attempt to bypass usage limits, or use KIKOA for unlawful purposes.</p>
+      <p>You must provide accurate registration details and keep your password secure. You are responsible for activity on your account. We may suspend accounts that abuse the service, attempt to bypass account or feature restrictions, or use KIKOA for unlawful purposes.</p>
       <h2>Your projects and content</h2>
       <p>You own the ideas you submit and the code KIKOA generates for your projects, subject to the licences of any third-party libraries included. You are responsible for reviewing generated software before publishing it, and for the content you publish, including business details, prices and legal notices.</p>
       <h2>AI Coins and packages</h2>
@@ -26,9 +26,9 @@ export function Terms() {
         <li>Packages are billed monthly in Tanzanian Shillings (TZS) through our payment provider, Snippe.</li>
         <li>A subscription is activated only after the payment is confirmed by the provider.</li>
         <li>The cost in AI Coins is shown before each chargeable AI task. Tasks that fail without producing a usable result are refunded.</li>
-        <li>The Free package's 10 AI Coins are a one-time grant. Paid package allowances and daily ceilings are shown on the Pricing page.</li>
-        <li>The Unlimited package is subject to a fair-use daily ceiling that does not exceed the Starter package's daily ceiling.</li>
-        <li>If a subscription expires, your projects are kept and Free package limits apply until you renew.</li>
+        <li>The Free package's 10 AI Coins are a one-time grant. Monthly Coin grants for paid packages are shown on the Pricing page. AI use draws from your available Coin balance, without a daily or monthly Coin spending cap. Unused Coins carry forward between billing periods.</li>
+        <li>Additional Coins can be purchased separately. Coins add to your balance after Snippe confirms payment and do not change your package or which features it includes.</li>
+        <li>If a subscription expires, your projects are kept and Free package features and project limits apply until you renew.</li>
       </ul>
       <h2>Third-party services</h2>
       <p>Databases, deployments, DNS and repositories you connect (for example Supabase, Netlify, Vercel, Cloudflare or GitHub) are provided by those companies under their own terms and may bill you directly. KIKOA asks for your approval before creating paid resources, publishing to production or changing DNS.</p>
@@ -48,7 +48,7 @@ export function Privacy() {
       <ul>
         <li>Account details: name, email address and authentication records.</li>
         <li>Project data: your descriptions, uploaded references, generated files, checkpoints, conversations and build, test and deployment logs.</li>
-        <li>Billing records: package, payment status, amount, a masked phone number and the provider's payment reference. We never receive or store your mobile money PIN.</li>
+        <li>Billing records: package or Coin purchase, payment status, amount, a masked phone number and the provider's payment reference. We never receive or store your mobile money PIN.</li>
         <li>Usage records: AI tasks run, tokens used and AI Coin transactions.</li>
         <li>Credentials you connect for third-party services, stored encrypted and used only to perform actions you request.</li>
       </ul>

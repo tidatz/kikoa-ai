@@ -3,6 +3,7 @@ import { Outlet, Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronRight, Coins, CreditCard, Database, FolderKanban, Globe2, LogOut, Menu, Plug, Plus, Rocket, Settings, Shield, Tags, X, type LucideIcon } from "lucide-react";
 import { Logo, Notice } from "./ui";
 import { useAuth, isAdmin, type Me } from "../lib/auth";
+import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import "./studio.css";
 
 type NavItem = { to: string; label: string; icon: LucideIcon };
@@ -18,6 +19,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
   ] },
   { label: "ACCOUNT", items: [
     { to: "/pricing", label: "Pricing", icon: Tags },
+    { to: COIN_TOP_UP_PATH, label: "Buy AI Coins", icon: Coins },
     { to: "/app/billing", label: "Billing & usage", icon: CreditCard },
     { to: "/app/settings", label: "Settings", icon: Settings },
   ] },
@@ -35,11 +37,15 @@ export default function StudioShell() {
   const nav = useNavigate();
   const menuRef = useRef<HTMLDialogElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
-  const connectors = new URLSearchParams(location.search).get("tab") === "integrations";
+  const params = new URLSearchParams(location.search);
+  const connectors = params.get("tab") === "integrations";
+  const topUp = params.get("coins") === "1";
   const close = () => menuRef.current?.close();
   const signOut = async () => { close(); await logout(); nav("/"); };
 
   function active(to: string) {
+    if (to === COIN_TOP_UP_PATH) return location.pathname === "/app/billing" && topUp;
+    if (to === "/app/billing") return location.pathname === to && !topUp;
     if (to === "/app/settings?tab=integrations") return location.pathname === "/app/settings" && connectors;
     if (to === "/app/settings") return location.pathname === to && !connectors;
     return location.pathname === to;

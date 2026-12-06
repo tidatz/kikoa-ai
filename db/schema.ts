@@ -355,10 +355,11 @@ export const subscriptions = pgTable("subscriptions", {
 export const payments = pgTable("payments", {
   id: id(),
   userId: text("user_id").notNull().references(() => profiles.id),
-  planId: text("plan_id").notNull().references(() => subscriptionPlans.id),
+  planId: text("plan_id").references(() => subscriptionPlans.id),
   provider: text("provider").notNull().default("snippe"),
   method: text("method").notNull(), // mobile_money | checkout
-  purpose: text("purpose").notNull(), // new | renewal | upgrade
+  purpose: text("purpose").notNull(), // new | renewal | upgrade | coin_topup
+  coinQuantity: integer("coin_quantity"), // immutable purchased quantity for a top-up
   amount: integer("amount").notNull(),
   currency: text("currency").notNull().default("TZS"),
   status: text("status").notNull().default("created"), // created | pending | completed | failed | voided | expired
@@ -368,7 +369,7 @@ export const payments = pgTable("payments", {
   phoneMasked: text("phone_masked"),
   channelProvider: text("channel_provider"),
   failureReason: text("failure_reason"),
-  appliedAt: timestamp("applied_at", { withTimezone: true }), // subscription activated from this payment
+  appliedAt: timestamp("applied_at", { withTimezone: true }), // subscription activated or coins granted
   reconciledAt: timestamp("reconciled_at", { withTimezone: true }),
   expiresAt: timestamp("expires_at", { withTimezone: true }),
   createdAt: createdAt(),
@@ -377,6 +378,12 @@ export const payments = pgTable("payments", {
   uniqueIndex("payments_ref_idx").on(t.providerReference),
   uniqueIndex("payments_idem_idx").on(t.idempotencyKey),
   index("payments_user_idx").on(t.userId, t.createdAt),
+  check("payments_purchase_shape", sql`(
+    (${t.purpose} = 'coin_topup' AND ${t.planId} IS NULL AND ${t.coinQuantity} IS NOT NULL
+      AND ${t.coinQuantity} BETWEEN 1 AND 1000 AND ${t.amount} > 0
+      AND ${t.provider} = 'snippe' AND ${t.method} = 'checkout' AND ${t.currency} = 'TZS') OR
+    (${t.purpose} <> 'coin_topup' AND ${t.planId} IS NOT NULL AND ${t.coinQuantity} IS NULL)
+  )`),
 ]);
 
 // Webhook replay / duplicate protection.
@@ -400,7 +407,7 @@ export const coinAccounts = pgTable("coin_accounts", {
 export const coinTransactions = pgTable("coin_transactions", {
   id: id(),
   userId: text("user_id").notNull().references(() => profiles.id),
-  type: text("type").notNull(), // initial_grant | monthly_grant | charge | refund | adjustment | expire
+  type: text("type").notNull(), // initial_grant | monthly_grant | topup_grant | charge | refund | adjustment | expire
   amount: integer("amount").notNull(), // signed
   balanceAfter: integer("balance_after").notNull(),
   jobId: uuid("job_id"),

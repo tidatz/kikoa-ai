@@ -1,9 +1,12 @@
+import { COIN_TOP_UP_PATH } from "./coin-top-up.ts";
+
 const prefix = "/app/billing?plan=";
 const key = "kikoa.checkout.intent.v1";
 const maxAge = 24 * 60 * 60_000;
 
-/** The only paid checkout continuation that may survive email verification. */
+/** Only exact, same-site billing destinations may survive email verification. */
 export function trustedCheckoutNext(value: unknown): string | null {
+  if (value === COIN_TOP_UP_PATH) return COIN_TOP_UP_PATH;
   if (typeof value !== "string" || !value.startsWith(prefix)) return null;
   const plan = value.slice(prefix.length);
   return /^[a-zA-Z0-9_-]{1,40}$/.test(plan) ? value : null;

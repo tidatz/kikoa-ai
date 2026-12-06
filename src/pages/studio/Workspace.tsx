@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { api, ago, fmtDate } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
+import { COIN_TOP_UP_PATH } from "../../lib/coin-top-up";
 import { BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../lib/attachment-limits";
 import AttachmentPicker, { uploadBuilderAttachments, type BuilderAttachment, type AttachmentSelection } from "../../components/AttachmentPicker";
 
@@ -366,7 +367,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
               </button>
             </div>
           </div>
-          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to="/pricing">View Pricing</Link></p>}
+          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
           {uploading && <p className="workspace-compose-hint" role="status">Uploading your references…</p>}
         </form>
       )}

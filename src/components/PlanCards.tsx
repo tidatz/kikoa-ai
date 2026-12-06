@@ -8,7 +8,6 @@ const FEATURE_LABELS: Record<string, string> = {
   github_sync: "GitHub sync", sandbox: "Remote sandbox execution", teams: "Team workspace & roles", priority: "Highest plan priority",
 };
 
-export const FAIR_USE = "Fair use: the Unlimited package is a commercial package name, not unrestricted AI execution. Its daily usage ceiling never exceeds the Starter package's daily ceiling.";
 
 export default function PlanCards({ plans, currentId, onChoose, paymentsAvailable }: { plans: any[]; currentId?: string; onChoose?: (p: any) => void; paymentsAvailable?: boolean }) {
   return (
@@ -25,8 +24,7 @@ export default function PlanCards({ plans, currentId, onChoose, paymentsAvailabl
             <p className="mt-3 font-display text-2xl font-semibold">{p.priceTzs === 0 ? "Free" : tzs(p.priceTzs)}</p>
             <p className="text-[12px] text-subtle">{p.priceTzs === 0 ? "forever" : "per month"}</p>
             <dl className="mt-4 space-y-1.5 text-[13px]">
-              <Row k="AI Coins" v={p.id === "free" ? `${p.initialCredits} one-time` : p.monthlyCredits != null ? `${p.monthlyCredits.toLocaleString()} / month` : "Being configured"} />
-              <Row k="Daily ceiling" v={p.dailyCap != null ? `${p.dailyCap} coins` : p.id === "free" ? "Balance-limited" : "Being configured"} />
+              <Row k="AI Coins granted" v={p.id === "free" ? `${p.initialCredits} one-time` : p.monthlyCredits != null ? `${p.monthlyCredits.toLocaleString()} / month` : "Being configured"} />
               <Row k="Projects" v={p.maxProjects != null ? String(p.maxProjects) : "Expanded"} />
               <Row k="Concurrent runs" v={String(p.maxConcurrentRuns)} />
               {p.maxTeamMembers > 1 && <Row k="Team members" v={String(p.maxTeamMembers)} />}
