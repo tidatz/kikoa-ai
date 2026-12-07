@@ -304,7 +304,10 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
   const u = userOf(c);
   const list = await asUser(u.id, async (tx) => {
     await projectFor(tx, u.id, c.req.param("id"));
-    return tx.select().from(messages).where(eq(messages.projectId, c.req.param("id"))).orderBy(asc(messages.createdAt)).limit(200);
+    // Fetch the newest messages, then restore chronological order for the chat transcript.
+    const recent = await tx.select().from(messages).where(eq(messages.projectId, c.req.param("id")))
+      .orderBy(desc(messages.createdAt), desc(messages.id)).limit(200);
+    return recent.reverse();
   });
   return ok(c, list);
 });

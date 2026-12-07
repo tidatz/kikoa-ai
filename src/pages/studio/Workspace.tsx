@@ -24,11 +24,56 @@ function useJobStream(jobId: string | null, onDone: () => void) {
   const done = useRef(onDone); done.current = onDone;
   useEffect(() => {
     if (!jobId) { setJob(null); return; }
+    let active = true;
+    let completed = false;
+    let fallback: ReturnType<typeof setInterval> | null = null;
+    let polling = false;
     const es = new EventSource(`/api/jobs/${jobId}/stream`);
-    es.addEventListener("job", (e) => setJob(JSON.parse((e as MessageEvent).data)));
-    es.addEventListener("done", () => { es.close(); done.current(); });
-    es.onerror = () => { /* EventSource reconnects automatically */ };
-    return () => es.close();
+    const stopFallback = () => {
+      if (fallback) clearInterval(fallback);
+      fallback = null;
+    };
+    const complete = () => {
+      if (!active || completed) return;
+      completed = true;
+      stopFallback();
+      es.close();
+      done.current();
+    };
+    const accept = (next: Job) => {
+      if (!active || completed) return;
+      setJob(next);
+      if (!["queued", "running"].includes(next.status)) complete();
+    };
+    const poll = async () => {
+      if (!active || completed || polling) return;
+      polling = true;
+      try {
+        const latest = await api.get<Job>(`/jobs/${jobId}`);
+        accept(latest);
+      } catch {
+        // The next retry may succeed. Keep the last visible status instead of hiding progress.
+      } finally {
+        polling = false;
+      }
+    };
+    es.addEventListener("job", (e) => {
+      try { accept(JSON.parse((e as MessageEvent).data) as Job); } catch { void poll(); }
+    });
+    es.addEventListener("done", complete);
+    es.onopen = stopFallback;
+    es.onerror = () => {
+      // EventSource retries automatically. Poll the authenticated job endpoint as a fallback
+      // for connections that remain closed (including proxy and mobile network failures).
+      if (!active || completed || fallback) return;
+      void poll();
+      fallback = setInterval(() => { void poll(); }, 5000);
+    };
+    return () => {
+      active = false;
+      stopFallback();
+      es.close();
+    };
   }, [jobId]);
   return job;
 }
