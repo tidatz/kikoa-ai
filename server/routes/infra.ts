@@ -13,7 +13,10 @@ import { projectFor, createApproval, recordInstantApproval } from "../access.ts"
 import { enqueueJob } from "../jobs.ts";
 import { entitlements, hasFeature } from "../billing/entitlements.ts";
 import { latestVersion, filesMap } from "../engine/files.ts";
-import { projectBookingContext, projectDatabaseRows } from "../infra/project-db-config.ts";
+import { checkedProjectDatabase, projectBookingContext, projectDatabaseRows } from "../infra/project-db-config.ts";
+import { executeGuardedRollback, RollbackGuardError } from "../infra/rollback-guard.ts";
+import { RuntimeDeploymentError, runtimeDeploymentConfirmation, type RuntimeDeployRequest } from "../infra/template-runtime-deploy.ts";
+import { checkTemplateRuntimeDeployment, reviewTemplateRuntimeDeployment } from "../infra/template-runtime-service.ts";
 import { prepareMigrationPlan } from "../infra/migration-guard.ts";
 import { DEPLOY_PROVIDERS, availableProfiles, TECH_PROFILES } from "../engine/registry.ts";
 import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../infra/deploy.ts";
@@ -111,22 +114,33 @@ infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), a
 
 infraRoutes.post("/deployments/:id/rollback", async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ confirm: z.literal(true) }));
-  void input;
-  const target = await asUser(u.id, async (tx) => {
-    const [d] = await tx.select().from(deployments).where(eq(deployments.id, c.req.param("id")));
-    if (!d) throw notFound("Deployment");
-    await projectFor(tx, u.id, d.projectId, "write");
-    if (!["superseded", "live"].includes(d.status) || d.environment !== "production" || !d.verifiedAt) throw bad("Only previously verified production deployments can be restored.");
-    return d;
-  });
-  if (target.provider === "netlify") await rollbackNetlify(u.id, target.providerSiteId!, target.providerDeployId!);
-  else if (target.provider === "vercel") throw bad("Vercel rollback: promote this deployment from your Vercel dashboard (API promotion is not implemented yet).");
-  await asSystem(async (tx) => {
-    await recordInstantApproval(tx, { userId: u.id, projectId: target.projectId, kind: "production_deploy", summary: `Rollback to deployment ${target.id}`, payload: { rollback: target.id } });
-    await tx.update(deployments).set({ status: "superseded" }).where(and(eq(deployments.projectId, target.projectId), eq(deployments.provider, target.provider), eq(deployments.environment, "production"), eq(deployments.status, "live")));
-    await tx.update(deployments).set({ status: "live", logs: [...(target.logs as string[]), `${new Date().toISOString()} Restored as live (rollback)`] }).where(eq(deployments.id, target.id));
-  });
+  await body(c, z.object({ confirm: z.literal(true) }).strict());
+  let target;
+  try {
+    target = await executeGuardedRollback({
+      load: () => asUser(u.id, async tx => {
+        const [target] = await tx.select().from(deployments).where(eq(deployments.id, c.req.param("id")));
+        if (!target) throw notFound("Deployment");
+        const [version] = target.versionId ? await tx.select({ id: projectVersions.id, projectId: projectVersions.projectId, files: projectVersions.files })
+          .from(projectVersions).where(and(eq(projectVersions.id, target.versionId), eq(projectVersions.projectId, target.projectId))) : [];
+        return { target, version: version ?? null };
+      }),
+      authorize: projectId => asUser(u.id, tx => projectFor(tx, u.id, projectId, "write")),
+      checkDatabase: (projectId, files, binding) => checkedProjectDatabase(projectId, files, "production",
+        { expectedBinding: binding, requireBinding: true, freshRuntimeCheck: true }),
+      promote: async destination => { if (destination.provider === "netlify") await rollbackNetlify(u.id, destination.providerSiteId!, destination.providerDeployId!); },
+      record: destination => asSystem(async tx => {
+        await projectFor(tx, u.id, destination.projectId, "write");
+        await recordInstantApproval(tx, { userId: u.id, projectId: destination.projectId, kind: "production_deploy",
+          summary: `Rollback to deployment ${destination.id}`, payload: { rollback: destination.id, versionId: destination.versionId } });
+        await tx.update(deployments).set({ status: "superseded" }).where(and(eq(deployments.projectId, destination.projectId), eq(deployments.provider, destination.provider), eq(deployments.environment, "production"), eq(deployments.status, "live")));
+        await tx.update(deployments).set({ status: "live", logs: [...(destination.logs as string[]), `${new Date().toISOString()} Restored as live (rollback)`] }).where(eq(deployments.id, destination.id));
+      }),
+    });
+  } catch (error) {
+    if (error instanceof RollbackGuardError) throw bad(error.message);
+    throw error;
+  }
   await audit({ actorId: u.id, action: "deployment.rollback", targetType: "deployment", targetId: target.id });
   return ok(c, { rolledBackTo: target.id });
 });
@@ -246,6 +260,39 @@ async function dbFor(userId: string, id: string, need: "read" | "write" | "admin
     return d;
   });
 }
+
+infraRoutes.post("/databases/:id/template-runtime/deploy", rateLimit("template-runtime-deploy", 4, 60_000), async (c) => {
+  const u = userOf(c);
+  const input = await body(c, z.object({ versionId: z.string().uuid(), environment: z.enum(["development", "production"]),
+    confirm: z.literal(true), confirmation: z.string().max(100) }).strict());
+  const d = await dbFor(u.id, c.req.param("id"), "admin");
+  try {
+    const request = await reviewTemplateRuntimeDeployment({ ...input, actorId: u.id, projectId: d.projectId, databaseId: d.id });
+    const { job } = await enqueueJob({ userId: u.id, projectId: d.projectId, kind: "template_runtime_deploy",
+      input: { ...request }, coins: 0, reason: "Deploy payment backend", origin: origin(c) });
+    return ok(c, { jobId: job.id, status: "queued", versionId: input.versionId, environment: input.environment }, 202);
+  } catch (error) {
+    if (error instanceof RuntimeDeploymentError) throw bad(error.message);
+    throw error;
+  }
+});
+
+infraRoutes.post("/databases/:id/template-runtime/verify", rateLimit("template-runtime-verify", 10, 60_000), async (c) => {
+  const signal = AbortSignal.timeout(15_000);
+  const u = userOf(c);
+  const input = await body(c, z.object({ versionId: z.string().uuid(), environment: z.enum(["development", "production"]) }).strict());
+  const d = await dbFor(u.id, c.req.param("id"), "admin");
+  const request: RuntimeDeployRequest = { ...input, actorId: u.id, projectId: d.projectId, databaseId: d.id,
+    confirm: true, confirmation: runtimeDeploymentConfirmation(input.environment) };
+  try {
+    const result = await checkTemplateRuntimeDeployment(request, signal);
+    return ok(c, { ready: !!result.evidence, error: result.error, versionId: input.versionId,
+      environment: input.environment, checkedAt: result.evidence?.checkedAt ?? null });
+  } catch (error) {
+    if (error instanceof RuntimeDeploymentError) throw bad(error.message);
+    throw error;
+  }
+});
 
 infraRoutes.post("/databases/:id/verify", async (c) => {
   const u = userOf(c);

@@ -10,6 +10,7 @@ import { addEvent, setStage, type JobRow } from "../jobs.ts";
 import { applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
 import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
 import { runStaticChecks, summarize, type Check } from "./qa.ts";
+import { templateExportFiles } from "./template-export.ts";
 
 type Project = typeof projects.$inferSelect;
 
@@ -136,7 +137,7 @@ export async function runPlan(job: JobRow) {
 
 async function engineerCall(job: JobRow, project: Project, instruction: string, readPaths: string[], spec: any, route: "codegen" | "debug" = "codegen", system = ENGINEER_SYSTEM, media?: AiMedia) {
   const limits = await getSetting("ai.limits");
-  const files = await asSystem((tx) => filesMap(tx, project.id));
+  const files = templateExportFiles(await asSystem((tx) => filesMap(tx, project.id)));
   const listing = Object.entries(files).map(([p, c]) => `${p} (${Buffer.byteLength(c)} B)`).join("\n") || "(empty project)";
   const memory = String(project.memory || "(none)").slice(0, 8_000);
   const digest = specDigest(spec);
@@ -250,7 +251,7 @@ export async function runModify(job: JobRow) {
   const refText = referenceText(input.references);
   const media = refText || input.attachmentKeys?.length ? await loadReferenceMedia(job.userId, input.attachmentKeys ?? []) : undefined;
   const [spec] = await asSystem((tx) => tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1));
-  const files = await asSystem((tx) => filesMap(tx, project.id));
+  const files = templateExportFiles(await asSystem((tx) => filesMap(tx, project.id)));
   const limits = await getSetting("ai.limits");
   const totalChars = Object.values(files).reduce((s, c) => s + c.length, 0);
   let read: string[];
