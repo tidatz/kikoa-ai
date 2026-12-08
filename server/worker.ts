@@ -3,8 +3,9 @@ import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./in
 import { browserDbModule } from "./infra/browser-db-config.ts";
 import { publicProjectFiles } from "./infra/public-project-files.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
-import { checkedProjectDatabase, projectBookingContext, projectDatabaseRows, projectDbModule } from "./infra/project-db-config.ts";
+import { checkedProjectDatabase, projectBookingContext, projectDatabaseRows } from "./infra/project-db-config.ts";
 import { assertMigrationTarget, executeGuardedMigrations, migrationApprovalHash, type MigrationFile } from "./infra/migration-guard.ts";
+import { runTemplateRuntimeDeployJob } from "./infra/template-runtime-service.ts";
 import { projectFor } from "./access.ts";
 import { and, eq, ne, desc, asc, sql } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
@@ -12,7 +13,8 @@ import { approvals, buildRuns, databaseMigrations, databases, deployments, messa
 import { asSystem, asUser } from "./db.ts";
 import { claimJob, finishJob, setStage, addEvent, enqueueJob, type JobRow } from "./jobs.ts";
 import { runBuild, runModify, runPlan } from "./engine/orchestrator.ts";
-import { runStaticChecks, summarize } from "./engine/qa.ts";
+import { deploymentChecks, summarize } from "./engine/qa.ts";
+import { templateExportFiles } from "./engine/template-export.ts";
 import { applyOps, filesMap } from "./engine/files.ts";
 import { RESERVED_CONFIG, profileById } from "./engine/registry.ts";
 import { sandbox } from "./infra/sandbox.ts";
@@ -27,7 +29,7 @@ export async function runJob(jobId: string) {
   const job = await claimJob(jobId);
   if (!job) return;
   try {
-    const handler = ({ plan: runPlan, build: runBuild, modify: runModify, deploy: runDeploy, sandbox: runSandbox, db_provision: runDbProvision, db_migrate: runDbMigrate } as Record<string, (j: JobRow) => Promise<any>>)[job.kind];
+    const handler = ({ plan: runPlan, build: runBuild, modify: runModify, deploy: runDeploy, sandbox: runSandbox, db_provision: runDbProvision, db_migrate: runDbMigrate, template_runtime_deploy: runTemplateRuntimeDeployJob } as Record<string, (j: JobRow) => Promise<any>>)[job.kind];
     if (!handler) throw new Error(`Unknown job kind ${job.kind}`);
     const out = await handler(job);
     if (out && out.ok === false) await finishJob(job, { ok: false, output: out, error: out.error ?? "Checks failed" });
@@ -81,7 +83,8 @@ async function advanceEntryBuild(job: JobRow, specId: string) {
 /* ---------------------------------------------------------------- artifact */
 
 export async function writeConfigFile(projectId: string) {
-  const content = await projectDbModule(projectId, "development");
+  const files = await asSystem(tx => filesMap(tx, projectId));
+  const content = browserDbModule((await checkedProjectDatabase(projectId, files, "development")).config);
   const limits = await getSetting("ai.limits");
   await asSystem((tx) => applyOps(tx, projectId, [{ op: "write", path: RESERVED_CONFIG, content }], { maxFiles: limits.maxFilesPerProject + 1, maxBytes: limits.maxProjectBytes + 5000 }, { allowReserved: true }));
 }
@@ -95,7 +98,7 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     if (pkg.scripts?.lint) steps.push({ cmd: "npm", args: ["run", "lint"] });
     if (pkg.scripts?.test) steps.push({ cmd: "npm", args: ["test"] });
     steps.push({ cmd: "npm", args: ["run", "build"] });
-    const source = { ...files, [RESERVED_CONFIG]: configModule };
+    const source = { ...templateExportFiles(files), [RESERVED_CONFIG]: configModule };
     const { results, artifact } = await sandbox().collect({ files: source, build: steps, outDir: "dist", timeoutMs: 10 * 60_000 });
     await asSystem((tx) => tx.insert(buildRuns).values({ projectId: project.id, jobId: job.id, kind: "production_build", command: steps.map((s) => `${s.cmd} ${s.args.join(" ")}`).join(" && "),
       status: artifact ? "passed" : "failed", exitCode: results.at(-1)?.exitCode ?? null, logs: results.map((r) => `${r.stdout}\n${r.stderr}`).join("\n---\n"), durationMs: results.reduce((s, r) => s + r.durationMs, 0) }));
@@ -133,7 +136,7 @@ async function runDeploy(job: JobRow) {
   };
 
   const checkedDatabase = await checkedProjectDatabase(project.id, files, production ? "production" : "development", {
-    expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking",
+    expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking", freshRuntimeCheck: true,
   });
   if (production && project.techProfile === "static-supabase" && !checkedDatabase.required && !checkedDatabase.config) {
     return fail("Connect and verify a production database in Studio → Databases. The development database cannot be published.");
@@ -144,8 +147,8 @@ async function runDeploy(job: JobRow) {
   if (dep.status === "checking") {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
     await deployLog(dep.id, `Validating checkpoint #${version.number} (${version.fileCount} files)`);
-    if (project.techProfile !== "vite-react") {
-      const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web" });
+    {
+      const checks = deploymentChecks(files, project.techProfile ?? "static-web");
       const s = summarize(checks);
       await asSystem((tx) => tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, versionId: version.id, status: s.status, checks, summary: `Pre-deploy: ${s.summary}` }));
       await deployLog(dep.id, `Checks: ${s.summary}`);
@@ -174,8 +177,18 @@ async function runDeploy(job: JobRow) {
   await asSystem((tx) => tx.update(deployments).set({ status: "deploying" }).where(eq(deployments.id, dep.id)));
   await setStage(job.id, "deploy", 50, `Deploying to ${dep.provider}`);
   let url: string; let siteId: string | undefined; let deployId: string | undefined;
+  const recheckPublication = async () => {
+    await asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, "write"));
+    if (production && checkedDatabase.required) {
+      const current = await checkedProjectDatabase(project.id, files, "production", {
+        expectedBinding: checkedDatabase.binding, requireBinding: true, freshRuntimeCheck: true,
+      });
+      if (current.error) throw new Error(current.error);
+    }
+  };
   try {
     if (dep.provider === "kikoa") {
+      await recheckPublication();
       url = production ? `${origin}/s/${project.slug}/` : `${origin}/s/d-${dep.id}/`;
       await deployLog(dep.id, "Published to KIKOA Hosting");
     } else {
@@ -184,7 +197,7 @@ async function runDeploy(job: JobRow) {
       const settings: any = project.settings ?? {};
       const target = dep.providerSiteId && (dep.provider === "vercel" || dep.provider === "netlify")
         ? await confirmProviderResource(await connectorCredential(dep.userId, dep.provider), dep.provider, dep.providerSiteId) : null;
-      await asUser(job.userId, (tx) => projectFor(tx, job.userId, dep.projectId, "write"));
+      await recheckPublication();
       const r = dep.provider === "netlify"
         ? await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
         : await deployToVercel(dep.userId, { projectName: target?.name ?? `kikoa-${project.slug}`.slice(0, 90), projectId: target?.id, artifact, production });
@@ -249,7 +262,9 @@ const SANDBOX_COMMANDS: Record<string, { cmd: string; args: string[] }[]> = {
 
 async function runSandbox(job: JobRow) {
   const { action, cmd, args } = job.input as any;
-  const files = await asSystem((tx) => filesMap(tx, job.projectId!));
+  await asUser(job.userId, tx => projectFor(tx, job.userId, job.projectId!, "write"));
+  // Build/custom commands can read every workspace file; never send owner setup credentials into that workspace.
+  const files = templateExportFiles(await asSystem((tx) => filesMap(tx, job.projectId!)));
   const [project] = await asSystem((tx) => tx.select().from(projects).where(eq(projects.id, job.projectId!)));
   if (action === "preview") {
     await setStage(job.id, "preview", 20, "Starting the dev server in the remote sandbox");

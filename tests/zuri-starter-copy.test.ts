@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { ENTRY_TEMPLATES } from "../src/lib/entry-templates.ts";
 import { starterBlueprint } from "../server/engine/starter-blueprint.ts";
 import { ZURI_MIGRATION } from "../server/engine/zuri-booking.ts";
+import { TEMPLATE_CONTRACTS } from "../server/engine/template-contracts.ts";
 import { projects, conversations, messages, projectSpecs, projectFiles, projectVersions, subscriptions, subscriptionPlans } from "../db/schema.ts";
 
 process.env.NETLIFY_DB_URL = "postgresql://fixture:fixture@127.0.0.1:1/fixture";
@@ -45,7 +46,7 @@ function fixture(features = ["database"], maxProjects: number | null = 5) {
     update: () => ({ set: () => ({ where: async () => { calls.push("update"); } }) }),
   };
   const transaction = async (id: string, callback: any) => { assert.equal(id, user); calls.push("transaction"); return callback(tx); };
-  const app = new Hono().use("*", sameOrigin, async (c, next) => { (c as any).set("user", { id: user }); await next(); })
+  const app = new Hono().use("*", sameOrigin, async (c, next) => { (c as any).set("user", { id: user, email: "owner@example.test", emailVerified: true }); await next(); })
     .route("/api", createStarterRoutes(transaction as any));
   app.onError((error: any, c) => c.json({ message: error.message }, error.status || 500));
   const request = (copyId = randomUUID(), template = "zuri", origin = "http://localhost") => app.request("/api/starters/" + template + "/copy", {
@@ -66,7 +67,40 @@ test("Zuri blueprint gives database-enabled plans all backend files and server-o
   assert.deepEqual(Object.keys(free.files), ["index.html"]);
   assert.equal(free.techProfile, "static-web");
   assert.equal(free.settings.starter.backend, "none");
-  for (const template of ENTRY_TEMPLATES.filter(t => t.id !== "zuri")) assert.deepEqual(Object.keys(starterBlueprint(template, ["database"]).files), ["index.html"]);
+  for (const template of ENTRY_TEMPLATES.filter(t => t.id !== "zuri")) {
+    const business = starterBlueprint(template, ["database"], "owner@example.test");
+    assert.deepEqual(Object.keys(business.files).sort(), [...TEMPLATE_CONTRACTS[template.id].requiredFiles, ...(TEMPLATE_CONTRACTS[template.id].optionalFiles ?? [])].sort());
+    assert.equal(business.settings.starter.backend, TEMPLATE_CONTRACTS[template.id].backend);
+    assert.equal(business.techProfile, "static-supabase");
+  }
+});
+
+for (const template of ENTRY_TEMPLATES.filter(t => t.id !== "zuri")) {
+  test(`${template.name} copy saves all backend files, setup instructions and checkpoint without provisioning`, async () => {
+    const f = fixture(); const copyId = randomUUID();
+    const response = await f.request(copyId, template.id);
+    assert.equal(response.status, 201, await response.clone().text());
+    const contract = TEMPLATE_CONTRACTS[template.id];
+    const files = f.records.get(projectFiles)!;
+    assert.deepEqual(files.map(r => r.path).sort(), [...contract.requiredFiles, ...(contract.optionalFiles ?? [])].sort());
+    assert.equal(f.records.get(projects)![0].settings.starter.backend, contract.backend);
+    assert.equal(f.records.get(projectVersions)![0].fileCount, contract.requiredFiles.length + (contract.optionalFiles?.length ?? 0));
+    assert.equal(f.records.get(projectSpecs)![0].requirements.data.persistenceRequired, true);
+    assert.match(f.records.get(messages)![0].content, /one-time owner setup code/);
+    assert.match(files.find(r => r.path === contract.migrationPath)!.content, /PRIVATE OWNER SETUP CODE: [a-f0-9]{48}/);
+    const originals = files.map(r => [r.path, r.content]);
+    const retry = await f.request(copyId, template.id);
+    assert.equal(retry.status, 200);
+    assert.deepEqual(f.records.get(projectFiles)!.map(r => [r.path, r.content]), originals);
+    assert.equal(f.records.get(projectVersions)!.length, 1);
+    const preview = fixture([]); assert.equal((await preview.request(randomUUID(), template.id)).status, 201);
+    assert.deepEqual(preview.records.get(projectFiles)!.map(r => r.path), ["index.html"]);
+    assert.match(preview.records.get(messages)![0].content, /visual preview/);
+  });
+}
+
+test("staff-backed templates reject a missing owner identity before any project write", async () => {
+  for (const template of ENTRY_TEMPLATES.filter(t => t.id !== "zuri")) assert.throws(() => starterBlueprint(template, ["database"]), /owner email/);
 });
 
 test("copy route checkpoints the complete full-stack starter inside the caller transaction", async () => {

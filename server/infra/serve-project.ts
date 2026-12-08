@@ -1,5 +1,6 @@
 import { isPublicProjectFile } from "./public-project-files.ts";
 import { RESERVED_CONFIG } from "../engine/registry.ts";
+import { templateBootstrapCodes } from "../engine/template-export.ts";
 
 const TYPES: Record<string, string> = {
   html: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8",
@@ -31,6 +32,11 @@ export function serveProjectFiles(files: Record<string, string>, subpath: string
   // A sandbox has an opaque origin; its own ES modules must load without credentials.
   if (opts.sandboxed && status === 200 && ext !== "html") headers["access-control-allow-origin"] = "*";
   let content = files[found];
+  if (/PRIVATE\s+OWNER\s+SETUP\s+CODE/i.test(content)
+    || templateBootstrapCodes(files).some(code => content.toLowerCase().includes(code) || found!.toLowerCase().includes(code))) {
+    return new Response("Private owner setup material must be removed from browser assets before previewing or publishing.",
+      { status: 503, headers: { ...headers, "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" } });
+  }
   if (ext === "html" && opts.sandboxed) content = content.replace(/<head([^>]*)>/i, (m) => `${m}${STORAGE_SHIM}`);
   return new Response(content, { status, headers: { ...headers, "content-type": TYPES[ext] ?? "application/octet-stream" } });
 }

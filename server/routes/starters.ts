@@ -31,7 +31,7 @@ routes.post("/starters/:id/copy", rateLimit("starter-copy", 8, 60_000), async c 
    const limit=ent.plan.maxProjects;
    const rows=await tx.execute(sql`select count(*)::int n from projects where owner_id=${u.id}`);
    if (limit!=null && Number((rows.rows??rows)[0].n)>=limit) throw payment(`Your package allows ${limit} projects. Remove a project or choose a larger package.`);
-   const starter = starterBlueprint(template, ent.features);
+   const starter = starterBlueprint(template, ent.features, u.email);
    const [project]=await tx.insert(projects).values({id,ownerId:u.id,name:template.name,slug:`${slugify(template.name)}-${randomToken(3)}`,
      description:template.idea,techProfile:starter.techProfile,settings:starter.settings,projectType:template.type,status:"ready_for_review"}).returning({id:projects.id});
    const [chat]=await tx.insert(conversations).values({projectId:id}).returning();

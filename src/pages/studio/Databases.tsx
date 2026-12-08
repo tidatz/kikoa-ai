@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Database, ShieldCheck, RefreshCw, Play, KeyRound } from "lucide-react";
 import { Button, Card, Empty, ErrorNote, Input, Label, Modal, Notice, SectionTitle, Select, Spinner, StatusBadge, Tabs, useApi, useToast } from "../../components/ui";
@@ -95,6 +95,7 @@ function DbDetail({ id, onClose }: { id: string | null; onClose: () => void }) {
           </div>
           {db.lastError && <Notice tone="bad">{db.lastError}</Notice>}
           {data.error && <Notice tone="bad">{data.error}</Notice>}
+          <PaymentBackend key={db.id} database={db} />
           <Tabs value={tab} onChange={setTab} tabs={[{ id: "tables", label: "Tables & policies" }, { id: "migrations", label: "Migrations" }, { id: "connection", label: "Connection" }, { id: "health", label: "Health & backups" }]} />
           {tab === "tables" && (!data.schema ? <p className="text-muted">{db.status === "active" ? "No schema information." : "Available once the database is active."}</p> : (
             <div className="space-y-3">
@@ -132,4 +133,84 @@ function DbDetail({ id, onClose }: { id: string | null; onClose: () => void }) {
       )}
     </Modal>
   );
+}
+
+function PaymentBackend({ database }: { database: any }) {
+  const { data, error, reload } = useApi<any>(`/projects/${database.projectId}`);
+  const [versionId, setVersionId] = useState("");
+  const [busy, setBusy] = useState<"deploy" | "verify" | null>(null);
+  const [result, setResult] = useState<{ ready: boolean; deployed?: boolean; error?: string | null; checkedAt?: string | null } | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [job, setJob] = useState<{ id: string; status: string; stage?: string; error?: string | null } | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const [jobRestored, setJobRestored] = useState(false);
+  const toast = useToast();
+  useEffect(() => {
+    if (jobId || jobRestored || !data) return;
+    setJobRestored(true);
+    const latest = data.jobs?.find((item: any) => item.kind === "template_runtime_deploy" && item.input?.databaseId === database.id);
+    if (latest) { setJobId(latest.id); setJob(latest); setVersionId(latest.input.versionId); }
+  }, [data, database.id, jobId, jobRestored]);
+  useEffect(() => {
+    if (!jobId) return;
+    let stopped = false; let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const current = await api.get<any>(`/jobs/${jobId}`);
+        if (stopped) return;
+        setJob(current); setJobError(null);
+        if (current.status === "succeeded") { setResult(current.output); reload(); return; }
+        if (["failed", "cancelled"].includes(current.status)) return;
+      } catch (failure) { if (stopped) return; setJobError((failure as Error).message); }
+      timer = setTimeout(poll, 2000);
+    };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [jobId, reload]);
+  const isPayline = data?.project?.settings?.starter?.id === "payline"
+    || data?.spec?.brief?.entryTemplate === "payline"
+    || data?.files?.some((file: any) => file.path === "supabase/migrations/0001_payline.sql");
+  if (!isPayline) return null;
+  const version = data.versions?.find((item: any) => item.id === versionId);
+  const confirmation = `Deploy payment backend to ${database.environment}`;
+  const enabled = data.access === "admin" && database.status === "active" && database.verifiedAt && version;
+  const jobActive = !!job && ["queued", "running"].includes(job.status);
+  const run = async (action: "deploy" | "verify") => {
+    if (!enabled || jobActive) return;
+    if (action === "deploy" && !window.confirm(`${confirmation}\n\nSupabase project: ${database.externalRef}\nCheckpoint #${version.number}: ${version.label}\n\nThis replaces the Payline function in this existing Supabase project. Its exact migrations must already be applied. Continue?`)) return;
+    setBusy(action); setResult(null);
+    try {
+      const response = await api.post(`/databases/${database.id}/template-runtime/${action}`, {
+        versionId, environment: database.environment,
+        ...(action === "deploy" ? { confirm: true, confirmation } : {}),
+      });
+      if (action === "deploy") {
+        setJobError(null); setJob({ id: response.jobId, status: "queued" }); setJobId(response.jobId);
+      } else setResult(response);
+    } catch (failure) { toast("bad", (failure as Error).message); }
+    finally { setBusy(null); }
+  };
+  return <section className="border border-line rounded-lg p-4 space-y-3" aria-label="Payline payment backend">
+    <div><h3 className="font-medium">Payline payment backend</h3>
+      <p className="text-muted mt-1">Target: {database.name} · <strong>{database.environment}</strong> · <span className="font-mono">{database.externalRef}</span></p></div>
+    <p className="text-muted">Apply the selected checkpoint's migrations to this dedicated database first. In this Supabase project's Secrets, set your own <code>SNIPPE_API_KEY</code> and <code>SNIPPE_WEBHOOK_SECRET</code>. Configure Snippe's signed webhook to <code className="break-all">https://{database.externalRef}.supabase.co/functions/v1/payline/webhook</code>.</p>
+    <p className="text-muted">Deploying uploads the selected checkpoint's function to this existing project. Verification checks its exact deployed version, database access and required secret configuration; it does not validate your Snippe account or make a payment. Website publishing requires its own approval.</p>
+    <ErrorNote error={error} />
+    <ErrorNote error={jobError} />
+    <label className="block"><Label>Checkpoint to deploy or verify</Label>
+      <Select value={versionId} disabled={!!busy || jobActive} onChange={event => { setVersionId(event.target.value); setResult(null); setJob(null); setJobId(null); }}>
+        <option value="">Choose a checkpoint</option>
+        {(data.versions ?? []).map((item: any) => <option key={item.id} value={item.id}>#{item.number} · {item.label}</option>)}
+      </Select></label>
+    {data.access !== "admin" && <p className="text-muted">A project administrator must deploy and verify the payment backend.</p>}
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" variant={database.environment === "production" ? "danger" : "outline"} disabled={!enabled || !!busy || jobActive} loading={busy === "deploy"} onClick={() => run("deploy")}>{confirmation}</Button>
+      <Button size="sm" variant="outline" disabled={!enabled || !!busy || jobActive} loading={busy === "verify"} onClick={() => run("verify")}>Verify payment backend</Button>
+    </div>
+    {jobActive && <Notice>{job?.status === "queued" ? "Payment backend deployment is queued." : "Payment backend deployment is running."} Progress is saved in a background job; you can reopen this database to check it.</Notice>}
+    {job && ["failed", "cancelled"].includes(job.status) && <Notice tone="bad">{job.error ?? "Payment backend deployment did not complete. Review the target and queue it again."}</Notice>}
+    {result && <Notice tone={result.ready ? "ok" : "warn"}>{result.ready
+      ? `Payment backend configuration verified${result.checkedAt ? ` at ${fmtDate(result.checkedAt)}` : ""}. No charge was made.`
+      : `${result.deployed ? "Function uploaded. " : ""}${result.error ?? "Payment backend is not ready. Configure it and verify again before publishing."}`}</Notice>}
+  </section>;
 }

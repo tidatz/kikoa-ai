@@ -1,10 +1,13 @@
 import * as acorn from "acorn";
 import { RESERVED_CONFIG } from "./registry.ts";
+import { templateBootstrapCodes } from "./template-export.ts";
+import { isPublicProjectFile } from "../infra/public-project-files.ts";
 
 export interface Check { id: string; name: string; status: "passed" | "failed" | "warning" | "skipped"; critical: boolean; detail: string; files?: string[] }
 
 const SECRET_PATTERNS: [RegExp, string][] = [
-  [/service_role/i, "Supabase service-role key reference"],
+  [/sb_secret_[0-9a-zA-Z_-]{16,}/, "Supabase secret key"],
+  [/whsec_[0-9a-zA-Z_-]{16,}/, "webhook signing secret"],
   [/sk_live_[0-9a-zA-Z]{10,}/, "live secret key"],
   [/snp_[0-9a-zA-Z]{16,}/, "Snippe API key"],
   [/-----BEGIN (RSA |EC )?PRIVATE KEY-----/, "private key"],
@@ -98,9 +101,21 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     detail: noViewport.length ? `No viewport meta tag in: ${noViewport.join(", ")}` : hasResponsive ? "Viewport meta and responsive CSS present. Visual checks on real devices are still recommended." : "No media queries or fluid layout rules found." });
 
   const sec: string[] = [];
+  const bootstrapCodes = templateBootstrapCodes(files);
   for (const p of paths) {
+    // A SQL role grant or an Edge Function environment lookup is not an exposed key.
+    // These exact private source directories are excluded from both static publishers.
+    // Literal credentials above are still rejected in every source file.
+    const privateBackend = !p.split("/").some(part => !part || part.startsWith("."))
+      && /^supabase\/(?:(?:migrations|optional)\/[^/]+\.sql|functions\/[a-zA-Z0-9_./-]+\.[cm]?[jt]s)$/.test(p);
+    const browserSource = isPublicProjectFile(p) || (!privateBackend && /\.(?:[cm]?[jt]sx?|html?|vue|svelte)$/i.test(p));
+    if (browserSource && (/PRIVATE\s+OWNER\s+SETUP\s+CODE/i.test(files[p])
+      || bootstrapCodes.some(code => files[p].toLowerCase().includes(code)))) {
+      sec.push(`${p}: private owner setup material in browser source`);
+    }
     if (p === RESERVED_CONFIG) continue;
     for (const [re, label] of SECRET_PATTERNS) if (re.test(files[p])) sec.push(`${p}: ${label}`);
+    if (/service_role/i.test(files[p]) && !privateBackend) sec.push(`${p}: Supabase service-role reference in public or unsupported source`);
     if (/\beval\s*\(|new Function\s*\(/.test(files[p]) && /\.(m?js|html)$/.test(p)) sec.push(`${p}: dynamic code evaluation`);
     if (/<script[^>]+src=["']http:\/\//i.test(files[p])) sec.push(`${p}: script loaded over insecure http`);
   }
@@ -135,6 +150,12 @@ function normalizePage(p: string) {
   if (x === "" || x.endsWith("/")) x += "index.html";
   if (!/\.[a-z0-9]+$/i.test(x)) x += ".html";
   return x;
+}
+
+/** React is checked by its build, but its source still passes the same credential gate before execution/publishing. */
+export function deploymentChecks(files: Record<string, string>, profile: string): Check[] {
+  const checks = runStaticChecks(files, { profile });
+  return profile === "vite-react" ? checks.filter(check => check.id === "security") : checks;
 }
 
 export function summarize(checks: Check[]) {
