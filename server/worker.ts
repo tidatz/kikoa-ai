@@ -1,6 +1,11 @@
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
+import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
+import { browserDbModule } from "./infra/browser-db-config.ts";
+import { publicProjectFiles } from "./infra/public-project-files.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
-import { projectDbModule, readBrowserDatabase } from "./infra/project-db-config.ts";
+import { checkedProjectDatabase, projectBookingContext, projectDatabaseRows, projectDbModule } from "./infra/project-db-config.ts";
+import { assertMigrationTarget, executeGuardedMigrations, migrationApprovalHash, type MigrationFile } from "./infra/migration-guard.ts";
+import { projectFor } from "./access.ts";
 import { and, eq, ne, desc, asc, sql } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import { approvals, buildRuns, databaseMigrations, databases, deployments, messages, conversations, projects, projectSpecs, projectVersions, testRuns } from "../db/schema.ts";
@@ -12,7 +17,7 @@ import { applyOps, filesMap } from "./engine/files.ts";
 import { RESERVED_CONFIG, profileById } from "./engine/registry.ts";
 import { sandbox } from "./infra/sandbox.ts";
 import { deployToNetlify, deployToVercel, verifyUrl, type Artifact } from "./infra/deploy.ts";
-import { supabase, isDestructive } from "./infra/supabase.ts";
+import { supabase } from "./infra/supabase.ts";
 import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
 import { getSetting } from "./settings.ts";
 import { entitlements } from "./billing/entitlements.ts";
@@ -81,7 +86,7 @@ export async function writeConfigFile(projectId: string) {
   await asSystem((tx) => applyOps(tx, projectId, [{ op: "write", path: RESERVED_CONFIG, content }], { maxFiles: limits.maxFilesPerProject + 1, maxBytes: limits.maxProjectBytes + 5000 }, { allowReserved: true }));
 }
 
-async function buildArtifact(job: JobRow, project: any, files: Record<string, string>, production: boolean): Promise<Artifact> {
+async function buildArtifact(job: JobRow, project: any, files: Record<string, string>, configModule: string): Promise<Artifact> {
   if (project.techProfile === "vite-react") {
     await setStage(job.id, "build", 30, "Installing, testing and building in the remote sandbox");
     const pkg = JSON.parse(files["package.json"] ?? "{}");
@@ -90,16 +95,16 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     if (pkg.scripts?.lint) steps.push({ cmd: "npm", args: ["run", "lint"] });
     if (pkg.scripts?.test) steps.push({ cmd: "npm", args: ["test"] });
     steps.push({ cmd: "npm", args: ["run", "build"] });
-    const source = { ...files, [RESERVED_CONFIG]: await projectDbModule(project.id, production ? "production" : "development") };
+    const source = { ...files, [RESERVED_CONFIG]: configModule };
     const { results, artifact } = await sandbox().collect({ files: source, build: steps, outDir: "dist", timeoutMs: 10 * 60_000 });
     await asSystem((tx) => tx.insert(buildRuns).values({ projectId: project.id, jobId: job.id, kind: "production_build", command: steps.map((s) => `${s.cmd} ${s.args.join(" ")}`).join(" && "),
       status: artifact ? "passed" : "failed", exitCode: results.at(-1)?.exitCode ?? null, logs: results.map((r) => `${r.stdout}\n${r.stderr}`).join("\n---\n"), durationMs: results.reduce((s, r) => s + r.durationMs, 0) }));
     if (!artifact) throw new Error("Production build failed in the sandbox. See Build logs.");
-    return Object.fromEntries(Object.entries(artifact).map(([p, b64]) => [p, Buffer.from(b64, "base64")]));
+    return publicProjectFiles(Object.fromEntries(Object.entries(artifact).map(([p, b64]) => [p, Buffer.from(b64, "base64")])));
   }
   const out: Artifact = {};
-  for (const [p, c] of Object.entries(files)) out[p] = Buffer.from(c);
-  out[RESERVED_CONFIG] = Buffer.from(await projectDbModule(project.id, production ? "production" : "development"));
+  for (const [p, c] of Object.entries(publicProjectFiles(files))) out[p] = Buffer.from(c);
+  out[RESERVED_CONFIG] = Buffer.from(configModule);
   return out;
 }
 
@@ -113,8 +118,12 @@ async function deployLog(id: string, line: string) {
 async function runDeploy(job: JobRow) {
   const { deploymentId, origin } = job.input as any;
   const [dep] = await asSystem((tx) => tx.select().from(deployments).where(eq(deployments.id, deploymentId)));
+  if (!dep || dep.userId !== job.userId || dep.projectId !== job.projectId) throw new Error("Deployment does not belong to this job.");
+  if (!["checking", "awaiting_approval", "approved"].includes(dep.status)) return { skipped: true };
+  await asUser(job.userId, (tx) => projectFor(tx, job.userId, dep.projectId, "write"));
   const [project] = await asSystem((tx) => tx.select().from(projects).where(eq(projects.id, dep.projectId)));
   const [version] = await asSystem((tx) => tx.select().from(projectVersions).where(eq(projectVersions.id, dep.versionId)));
+  if (!project || !version || version.projectId !== project.id) throw new Error("Deployment checkpoint does not belong to this project.");
   const files = version.files as Record<string, string>;
   const production = dep.environment === "production";
   const fail = async (msg: string) => {
@@ -123,10 +132,15 @@ async function runDeploy(job: JobRow) {
     return { ok: false, error: msg };
   };
 
-  if (production && project.techProfile === "static-supabase"
-      && !(await readBrowserDatabase(project.id, "production"))) {
+  const checkedDatabase = await checkedProjectDatabase(project.id, files, production ? "production" : "development", {
+    expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking",
+  });
+  if (production && project.techProfile === "static-supabase" && !checkedDatabase.required && !checkedDatabase.config) {
     return fail("Connect and verify a production database in Studio → Databases. The development database cannot be published.");
   }
+  if (production && checkedDatabase.error) return fail(checkedDatabase.error);
+  // Capture once; external artifacts use the same credentials whose database and migration identity passed checks.
+  const configModule = browserDbModule(checkedDatabase.config);
   if (dep.status === "checking") {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
     await deployLog(dep.id, `Validating checkpoint #${version.number} (${version.fileCount} files)`);
@@ -138,16 +152,23 @@ async function runDeploy(job: JobRow) {
       if (s.failedCritical.length) return fail(`Pre-deploy checks failed: ${s.failedCritical.map((c) => c.name).join(", ")}`);
     }
     if (production) {
-      await asSystem((tx) => tx.update(deployments).set({ status: "awaiting_approval" }).where(eq(deployments.id, dep.id)));
+      const [current] = await asSystem(tx => tx.select({ logs: deployments.logs }).from(deployments).where(eq(deployments.id, dep.id)));
+      await asSystem((tx) => tx.update(deployments).set({ status: "awaiting_approval",
+        logs: checkedDatabase.binding ? [...(current.logs as string[]), zuriBindingLog(checkedDatabase.binding)] : current.logs,
+      }).where(eq(deployments.id, dep.id)));
       await deployLog(dep.id, "Waiting for production approval. Browser workflows have not been automatically verified.");
       return { awaitingApproval: true };
     }
   } else if (dep.status === "awaiting_approval" || dep.status === "approved") {
+    await asUser(job.userId, (tx) => projectFor(tx, job.userId, dep.projectId, "write"));
     const [ap] = await asSystem((tx) => tx.select().from(approvals).where(eq(approvals.id, dep.approvalId)));
-    if (!ap || ap.status !== "approved" || ap.payloadHash !== sha256(JSON.stringify(deploymentApprovalPayload(dep)))) {
+    if (!productionApprovalMatches(ap, dep, sha256(JSON.stringify(deploymentApprovalPayload(dep))))) {
       return fail("Production approval is missing or does not match this deployment.");
     }
-    await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(eq(approvals.id, ap.id)));
+    const [consumed] = await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(and(
+      eq(approvals.id, ap.id), eq(approvals.status, "approved"), sql`${approvals.expiresAt} > now()`,
+    )).returning({ id: approvals.id }));
+    if (!consumed) return fail("Production approval expired or was already used.");
   } else return { skipped: true };
 
   await asSystem((tx) => tx.update(deployments).set({ status: "deploying" }).where(eq(deployments.id, dep.id)));
@@ -158,11 +179,12 @@ async function runDeploy(job: JobRow) {
       url = production ? `${origin}/s/${project.slug}/` : `${origin}/s/d-${dep.id}/`;
       await deployLog(dep.id, "Published to KIKOA Hosting");
     } else {
-      const artifact = await buildArtifact(job, project, files, production);
+      const artifact = await buildArtifact(job, project, files, configModule);
       await deployLog(dep.id, `Artifact ready: ${Object.keys(artifact).length} files`);
       const settings: any = project.settings ?? {};
       const target = dep.providerSiteId && (dep.provider === "vercel" || dep.provider === "netlify")
         ? await confirmProviderResource(await connectorCredential(dep.userId, dep.provider), dep.provider, dep.providerSiteId) : null;
+      await asUser(job.userId, (tx) => projectFor(tx, job.userId, dep.projectId, "write"));
       const r = dep.provider === "netlify"
         ? await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
         : await deployToVercel(dep.userId, { projectName: target?.name ?? `kikoa-${project.slug}`.slice(0, 90), projectId: target?.id, artifact, production });
@@ -299,45 +321,45 @@ export async function verifyDatabase(userId: string, databaseId: string) {
 }
 
 async function runDbMigrate(job: JobRow) {
-  const { databaseId, approvalId } = job.input as any;
-  const [db] = await asSystem((tx) => tx.select().from(databases).where(eq(databases.id, databaseId)));
-  if (db.status !== "active") throw new Error("Database is not active.");
-  const files = await asSystem((tx) => filesMap(tx, db.projectId));
-  const migrations = Object.keys(files).filter((p) => p.startsWith("supabase/migrations/") && p.endsWith(".sql")).sort();
-  const applied = await asSystem((tx) => tx.select().from(databaseMigrations).where(eq(databaseMigrations.databaseId, databaseId)).orderBy(asc(databaseMigrations.name)));
-  let approved = false;
-  if (approvalId) {
-    const [ap] = await asSystem((tx) => tx.select().from(approvals).where(eq(approvals.id, approvalId)));
-    approved = ap?.status === "approved" && ap.kind === "destructive_migration";
-    if (approved) await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(eq(approvals.id, approvalId)));
-  }
-  const done: string[] = [];
-  for (const path of migrations) {
-    const name = path.split("/").pop()!;
-    const sqlText = files[path];
-    const checksum = sha256(sqlText);
-    const prev = applied.find((a: any) => a.name === name);
-    if (prev?.status === "applied") {
-      if (prev.checksum !== checksum) await addEvent(job.id, "warning", `${name} changed after it was applied; create a new migration instead.`);
-      continue;
-    }
-    const destructive = isDestructive(sqlText);
-    if (destructive && !approved) {
-      await asSystem((tx) => tx.insert(databaseMigrations).values({ databaseId, name, checksum, sql: sqlText, destructive, status: "pending" })
-        .onConflictDoUpdate({ target: [databaseMigrations.databaseId, databaseMigrations.name], set: { checksum, sql: sqlText, destructive, status: "pending" } }));
-      return { ok: false, error: `${name} contains destructive statements and needs your approval.`, needsApproval: name };
-    }
-    await setStage(job.id, "migrate", 50, `Applying ${name}`);
-    try {
-      await supabase.query(job.userId, db.externalRef!, sqlText);
-      await asSystem((tx) => tx.insert(databaseMigrations).values({ databaseId, name, checksum, sql: sqlText, destructive, status: "applied", appliedAt: new Date() })
-        .onConflictDoUpdate({ target: [databaseMigrations.databaseId, databaseMigrations.name], set: { checksum, sql: sqlText, destructive, status: "applied", appliedAt: new Date(), error: null } }));
-      done.push(name);
-    } catch (e) {
-      await asSystem((tx) => tx.insert(databaseMigrations).values({ databaseId, name, checksum, sql: sqlText, destructive, status: "failed", error: (e as Error).message })
-        .onConflictDoUpdate({ target: [databaseMigrations.databaseId, databaseMigrations.name], set: { status: "failed", error: (e as Error).message } }));
-      return { ok: false, error: `${name} failed: ${(e as Error).message}` };
-    }
-  }
-  return { applied: done };
+  const { databaseId, approvalId } = job.input as { databaseId: string; approvalId?: string };
+  const save = (migration: MigrationFile, status: "pending" | "applied" | "failed", error?: string) => asSystem((tx) => {
+    const values = { databaseId, name: migration.name, checksum: migration.checksum, sql: migration.sql,
+      destructive: migration.destructive, status, appliedAt: status === "applied" ? new Date() : null, error: error ?? null };
+    return tx.insert(databaseMigrations).values(values).onConflictDoUpdate({
+      target: [databaseMigrations.databaseId, databaseMigrations.name], set: values,
+      // Concurrent retries must not rewrite an immutable applied migration record.
+      setWhere: ne(databaseMigrations.status, "applied"),
+    });
+  });
+  return executeGuardedMigrations({ databaseId, approvalId, userId: job.userId, projectId: job.projectId }, {
+    authorizeAdmin: () => asUser(job.userId, (tx) => projectFor(tx, job.userId, job.projectId!, "admin")),
+    loadState: async () => {
+      const [database] = await asSystem((tx) => tx.select().from(databases).where(eq(databases.id, databaseId)));
+      if (!database || database.projectId !== job.projectId) return { database, databases: [], files: {}, applied: [] };
+      const files = await asSystem((tx) => filesMap(tx, database.projectId));
+      const dedicatedProject = (await projectBookingContext(database.projectId, files)).required;
+      const databaseRows = await projectDatabaseRows(database.projectId, dedicatedProject);
+      const applied = await asSystem((tx) => tx.select({ databaseId: databaseMigrations.databaseId, name: databaseMigrations.name,
+        checksum: databaseMigrations.checksum, status: databaseMigrations.status,
+      }).from(databaseMigrations).where(eq(databaseMigrations.databaseId, databaseId)));
+      const [approval] = approvalId ? await asSystem((tx) => tx.select().from(approvals).where(and(
+        eq(approvals.id, approvalId), eq(approvals.userId, job.userId), eq(approvals.projectId, job.projectId!),
+      ))) : [];
+      return { database, databases: databaseRows, files, applied, approval, dedicatedProject };
+    },
+    validateTarget: async (payload) => assertMigrationTarget(payload, await projectDatabaseRows(payload.projectId, payload.dedicatedProject)),
+    consumeApproval: async (id, payload) => {
+      const [consumed] = await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(and(
+        eq(approvals.id, id), eq(approvals.status, "approved"), eq(approvals.kind, "destructive_migration"),
+        eq(approvals.userId, job.userId), eq(approvals.projectId, job.projectId!),
+        eq(approvals.payloadHash, migrationApprovalHash(payload)), sql`${approvals.expiresAt} > now()`,
+      )).returning({ id: approvals.id }));
+      return !!consumed;
+    },
+    pending: (migration) => save(migration, "pending"),
+    stage: (migration) => setStage(job.id, "migrate", 50, `Applying ${migration.name}`),
+    execute: (migration, payload) => supabase.query(job.userId, payload.databaseRef, migration.sql),
+    applied: (migration) => save(migration, "applied"),
+    failed: (migration, error) => save(migration, "failed", error.message),
+  });
 }

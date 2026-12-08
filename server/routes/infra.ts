@@ -12,7 +12,9 @@ import { userOf, type AuthUser } from "../auth.ts";
 import { projectFor, createApproval, recordInstantApproval } from "../access.ts";
 import { enqueueJob } from "../jobs.ts";
 import { entitlements, hasFeature } from "../billing/entitlements.ts";
-import { latestVersion } from "../engine/files.ts";
+import { latestVersion, filesMap } from "../engine/files.ts";
+import { projectBookingContext, projectDatabaseRows } from "../infra/project-db-config.ts";
+import { prepareMigrationPlan } from "../infra/migration-guard.ts";
 import { DEPLOY_PROVIDERS, availableProfiles, TECH_PROFILES } from "../engine/registry.ts";
 import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../infra/deploy.ts";
 import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
@@ -286,10 +288,20 @@ infraRoutes.post("/databases/:id/migrate", async (c) => {
 infraRoutes.post("/databases/:id/destructive-approval", async (c) => {
   const u = userOf(c);
   const d = await dbFor(u.id, c.req.param("id"), "admin");
-  const pending = await asUser(u.id, (tx) => tx.select().from(databaseMigrations).where(and(eq(databaseMigrations.databaseId, d.id), eq(databaseMigrations.status, "pending"), eq(databaseMigrations.destructive, true))));
+  const files = await asUser(u.id, (tx) => filesMap(tx, d.projectId));
+  const applied = await asUser(u.id, (tx) => tx.select().from(databaseMigrations).where(eq(databaseMigrations.databaseId, d.id)));
+  let plan: ReturnType<typeof prepareMigrationPlan>;
+  try {
+    const dedicatedProject = (await projectBookingContext(d.projectId, files)).required;
+    plan = prepareMigrationPlan({ userId: u.id, projectId: d.projectId, databaseId: d.id }, {
+      database: d, databases: await projectDatabaseRows(d.projectId, dedicatedProject), files, applied, dedicatedProject,
+    });
+  } catch (error) { throw bad((error as Error).message); }
+  const pending = plan.pending.filter(migration => migration.destructive);
   if (!pending.length) throw bad("No destructive migration is waiting.");
   const ap = await asSystem((tx) => createApproval(tx, { userId: u.id, projectId: d.projectId, kind: "destructive_migration",
-    summary: `Apply destructive migration(s) ${pending.map((m: any) => m.name).join(", ")} to the ${d.environment} database. Data may be permanently removed.`, payload: { databaseId: d.id, migrations: pending.map((m: any) => m.name) } }));
+    summary: `Apply destructive migration(s) ${pending.map(m => m.name).join(", ")} to the ${d.environment} database. Data may be permanently removed.`,
+    payload: plan.payload }));
   return ok(c, { approvalId: ap.id });
 });
 
