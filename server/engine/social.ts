@@ -2,9 +2,9 @@
 export function socialFeatures(idea: unknown) {
   if (typeof idea !== "string" || /\b(mockup|prototype|landing page|portfolio|ui only|frontend only|static demo|bila database|muonekano tu|no backend|no database)\b/i.test(idea)) return [];
   const features: string[] = [];
-  if (/\b(chat app|messaging app|instant messaging|real[- ]time chat|app ya (?:chat|ujumbe|mawasiliano)|kutumiana ujumbe|private messaging|group chat)\b/i.test(idea)) features.push("chat");
-  if (/\b(social network|social media app|social feed|microblogging|mtandao wa kijamii|news feed|photo sharing app)\b/i.test(idea)) features.push("feed");
-  for (const m of idea.matchAll(/\b(?:app(?:lication)?|platform|clone|tovuti|programu)\s+(?:(?:like|kama|similar to|ya)\s+)?(whatsapp|telegram|twitter|instagram|x)\b|\b(whatsapp|telegram|twitter|instagram)[ -](?:clone|style app)\b/gi)) {
+  if (/\b(chat app|messaging app|instant messaging|real[- ]time chat|app ya (?:chat|ujumbe|mawasiliano)|kutumiana ujumbe|private messaging|group chat|direct messages|ujumbe binafsi)\b/i.test(idea)) features.push("chat");
+  if (/\b(social network|social media app|social feed|microblogging|mtandao wa kijamii|news feed|photo sharing app|machapisho ya jamii)\b/i.test(idea)) features.push("feed");
+  for (const m of idea.matchAll(/\b(?:app(?:lication)?|platform|clone|tovuti|programu)\s+(?:(?:like|kama|similar to|ya)\s+)?(whatsapp|telegram|twitter|twiter|instagram|x)\b|\b(whatsapp|telegram|twitter|twiter|instagram)[ -](?:clone|style app)\b/gi)) {
     const brand = (m[1] || m[2]).toLowerCase();
     features.push(/^(whatsapp|telegram)$/.test(brand) ? "chat" : "feed");
     if (brand === "instagram") features.push("media");

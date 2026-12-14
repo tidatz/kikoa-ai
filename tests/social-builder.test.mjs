@@ -8,6 +8,7 @@ for (const [idea, expected] of [
   ["Nitengenezee app kama WhatsApp", ["chat"]],
   ["application kama Telegram", ["chat"]],
   ["build an app like Twitter", ["feed"]],
+  ["app kama Twiter", ["feed"]],
   ["app kama Instagram", ["feed","media"]],
   ["app ya mawasiliano, kutuma picha", ["chat","media"]],
   ["shop with WhatsApp link", []], ["Instagram landing page", []],

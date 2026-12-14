@@ -102,3 +102,4 @@
 .k-entry-add-button:hover{background:#dae6ff}
 .k-entry-add-button:disabled{opacity:.5;cursor:not-allowed}
 .k-entry-add-button svg{width:22px;height:22px}
+.k-thumb-baraza{background:linear-gradient(135deg,#143d36,#246b55);color:#edffe9;gap:12px;font-size:20px;justify-content:center;align-items:center}

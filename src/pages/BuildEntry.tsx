@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, ArrowUp, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
+import { ArrowRight, ArrowUp, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import { api } from "../lib/api";
@@ -230,7 +230,7 @@ function BuildScreen() {
       </div>
       <div className="k-entry-grid">
         {ENTRY_TEMPLATES.filter(t => filter === "All" || t.category === filter).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
-          {t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
+          {t.id === "baraza" ? <div className="k-thumb k-thumb-baraza"><MessagesSquare /><span>Baraza</span></div> : t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
           : <img className={`k-thumb k-thumb-${t.id}`} src={`/kikoa/${t.id}.webp`} alt="" width="267" height="200" />}
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
           <span className="k-template-kind">{t.kind}</span>
@@ -243,7 +243,7 @@ function BuildScreen() {
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">Interactive preview. No bookings, orders or payments are submitted here.</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{preview.id === "baraza" ? "Local demo. Connect Supabase and apply the migration after copying." : "Interactive preview. No bookings, orders or payments are submitted here."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>

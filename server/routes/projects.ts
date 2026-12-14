@@ -134,7 +134,7 @@ const NewProject = z.object({
   projectType: z.string().max(60).optional(),
   orgId: z.string().uuid().optional(),
   entryId: z.string().uuid().optional(),
-  entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline"]).optional(),
+  entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline","baraza"]).optional(),
   entryMaxCoins: z.number().int().nonnegative().max(100000).optional(),
   references: ReferenceInput,
 });
