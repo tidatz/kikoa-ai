@@ -166,6 +166,8 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
       if (existing) {
         const [saved] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, existing.id), eq(projectSpecs.version, 1)));
         if (!saved) throw conflict("The initial project specification is unavailable.");
+        const approved = (saved.brief as any)?.entryMaxCoins;
+        if (typeof approved === "number" && approved < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Review the current price before starting a new draft.");
         return { project: existing, spec: saved };
       }
     }
@@ -175,6 +177,14 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
     if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
     if (entryProjectId && input.entryMaxCoins !== undefined && input.entryMaxCoins < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Reload this page to see the current price.");
+    // A first prompt can include both planning and building. Check affordability
+    // before allocating a project slot. The reservation still locks the balance.
+    if (entryProjectId) {
+      const needed = pricing.plan + (input.entryMaxCoins === undefined ? 0 : pricing.build);
+      const [wallet] = await tx.select({balance:coinAccounts.balance}).from(coinAccounts).where(eq(coinAccounts.userId,u.id));
+      const balance = wallet?.balance ?? 0;
+      if (balance < needed) throw payment(`This project needs ${needed} AI Coins. Your balance is ${balance}.`, {reason:"balance",needed,balance});
+    }
     const [project] = await tx.insert(projects).values({
       ...(entryProjectId ? { id: entryProjectId } : {}),
       ownerId: u.id, orgId: input.orgId ?? null, name: input.name, slug: `${slugify(input.name)}-${randomToken(3)}`,
@@ -385,13 +395,13 @@ projectRoutes.post("/jobs/:jobId/resume", async (c) => {
   // A resumed build is a new job that continues pending tasks; finished tasks are copied, not regenerated.
   const { job: next } = await enqueueJob({
     userId: u.id, projectId: job.projectId, kind: "build", input: job.input as any, idempotencyKey: `resume:${job.id}`, coins: pricing.build, reason: "Resume build", origin: origin(c),
-    beforeTrigger: (nextId) => asSystem(async (tx) => {
+    beforeTrigger: async (nextId, tx) => {
       const done = await tx.select().from(tasks).where(eq(tasks.jobId, job.id));
       if (done.length) {
         await tx.insert(tasks).values(done.map((t: any) => ({ projectId: t.projectId, jobId: nextId, seq: t.seq, agentRole: t.agentRole, title: t.title, description: t.description, files: t.files,
           status: t.status === "done" ? "done" : "pending", result: t.status === "done" ? t.result : null })));
       }
-    }),
+    },
   });
   return ok(c, { jobId: next.id }, 202);
 });

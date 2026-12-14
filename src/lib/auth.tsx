@@ -25,11 +25,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const callback = useRef<ReturnType<typeof handleAuthCallback> | null>(null);
 
   const refresh = useCallback(async () => {
-    const u = await getUser();
+    const u = await getUser().catch(() => null);
     setSignedIn(!!u);
     if (u) {
       try { setMe(await api.get<Me>("/me")); } catch { setMe(null); }
-    } else setMe(null);
+    } else { setMe(null); setRecovery(false); }
   }, []);
 
   useEffect(() => {
@@ -47,7 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return onAuthChange((ev) => { if (ev === "recovery") setRecovery(true); refresh(); });
   }, [refresh]);
 
-  const logout = useCallback(async () => { await idLogout().catch(() => {}); setMe(null); setSignedIn(false); }, []);
+  const logout = useCallback(async () => { await idLogout().catch(() => {}); setMe(null); setSignedIn(false); setRecovery(false); }, []);
 
   return <Ctx.Provider value={{ ready, signedIn, me, refresh, logout, recovery, clearRecovery: () => setRecovery(false), callbackMessage, callbackType }}>{children}</Ctx.Provider>;
 }

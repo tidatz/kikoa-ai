@@ -239,7 +239,7 @@ export async function runBuild(job: JobRow) {
   await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : `${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""}`);
   await assistantSay(project.id, ok
     ? `Build saved as checkpoint #${version.number}. ${qa.summary} Open the preview to verify your main workflows before publishing.`
-    : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Your coins for this build were refunded. Describe what to fix, or press Resume to retry.`, job.id);
+    : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Check Billing → AI Coin ledger for any refund. Describe what to fix, or press Resume to retry.`, job.id);
   return { ok, versionId: version.id, tests: qa.summary, error: ok ? undefined : qa.summary };
 }
 
@@ -277,6 +277,6 @@ export async function runModify(job: JobRow) {
   const ok = !qa.failedCritical.length;
   await appendMemory(project.id, `Change: ${instruction.slice(0, 120)} → ${summary}`);
   await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : qa.summary);
-  await assistantSay(project.id, ok ? `${summary || "Change applied."}\n\nChecks: ${qa.summary} Checkpoint #${version.number} saved.` : `I applied the change but checks still fail: ${qa.summary} Coins were refunded. You can restore checkpoint #${version.number - 1} or describe a fix.`, job.id);
+  await assistantSay(project.id, ok ? `${summary || "Change applied."}\n\nChecks: ${qa.summary} Checkpoint #${version.number} saved.` : `I applied the change but checks still fail: ${qa.summary} Check Billing → AI Coin ledger for any refund. You can restore checkpoint #${version.number - 1} or describe a fix.`, job.id);
   return { ok, versionId: version.id, error: ok ? undefined : qa.summary };
 }

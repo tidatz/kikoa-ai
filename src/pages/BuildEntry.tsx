@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, ArrowUp, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
 import { starterSource } from "../lib/starter-source";
@@ -33,6 +33,7 @@ function BuildScreen() {
   const [fileError, setFileError] = useState("");
   const [missingFiles, setMissingFiles] = useState(false);
   const [storageOK, setStorageOK] = useState(true);
+  const [funding, setFunding] = useState<"balance"|"plan"|null>(null);
   const [templateError, setTemplateError] = useState("");
   const copyId = useRef<{template: string; id: string} | null>(null);
   const fileKey = useRef(draft.attachmentDraftId);
@@ -87,7 +88,7 @@ function BuildScreen() {
   };
   const update = (idea: string, template: string) => {
     const d = { ...draft, id: draft.pending ? emptyEntry().id : draft.id, idea, template, pending: false };
-    store(d); setStatus("");
+    store(d); setStatus(""); setFunding(null);
   };
   const saveFiles = async (next: File[], notes: string[] = []) => {
     if (selectionLock.current || submitting.current) return;
@@ -119,7 +120,7 @@ function BuildScreen() {
   };
   const start = useCallback(async (d: EntryDraft, selectedFiles: File[]) => {
     if (submitting.current) return;
-    submitting.current = true; setBusy(true); setStatus("");
+    submitting.current = true; setBusy(true); setStatus(""); setFunding(null);
     const t = ENTRY_TEMPLATES.find(item => item.id === d.template);
     try {
       if (d.attachmentCount && d.attachmentCount !== selectedFiles.length) throw new Error("Your saved files could not be restored. Replace them, or remove missing attachments to send the prompt.");
@@ -138,6 +139,7 @@ function BuildScreen() {
       if (d.attachmentDraftId) void saveEntryFiles(d.attachmentDraftId, []).catch(() => {});
       nav(`/app/projects/${r.project.id}`, { replace: true });
     } catch (e) {
+      if (e instanceof ApiError && e.status===402) setFunding(e.details?.reason==="balance"?"balance":"plan");
       setStatus(e instanceof Error ? e.message : "Could not open the project. Your idea is saved, so you can try again.");
     } finally { submitting.current = false; setBusy(false); }
   }, [nav]);
@@ -220,6 +222,11 @@ function BuildScreen() {
         {missingFiles && <p className="k-entry-status" role="alert">The saved attachments aren’t available in this browser. Reattach them, or <button type="button" className="k-entry-inline" onClick={() => void saveFiles([])}>remove missing attachments</button>.</p>}
         {busy && <p className="k-entry-status" role="status">Opening your project…</p>}
         {status && <p className="k-entry-status" role="alert">{status}</p>}
+        {funding && <p className="k-entry-status">
+          {funding==="balance" && <><Link className="underline" to={COIN_TOP_UP_PATH}>Buy AI Coins</Link>{" · "}</>}
+          <Link className="underline" to="/pricing">Compare plans</Link>
+          {" · "}Return here to review your draft before sending.
+        </p>}
       </div>
     </section>
     <EntryRecent enabled={ready && signedIn} />

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { ArrowRight, Coins, ExternalLink, Loader2, ShieldCheck, Smartphone } from "lucide-react";
 import { Button, Card, ErrorNote, Input, Label, Modal, Notice, SectionTitle, Spinner, Stat, StatusBadge, Tabs, useApi } from "../../components/ui";
+import { readEntry } from "../../lib/entry-draft";
+import { paymentFinal, paymentNeedsCheck, stopChecking, validPaymentId } from "../../lib/payment-watch";
 import { api, fmtDate, tzs } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { canBuyCoins, COIN_TOP_UP_MAX, COIN_TOP_UP_MIN, COIN_TOP_UP_PATH, COIN_TOP_UP_PRICE_TZS, parseCoinQuantity } from "../../lib/coin-top-up";
@@ -40,7 +42,7 @@ export default function Billing() {
   if (loading && !data) return <Spinner />;
   if (!data) return <ErrorNote error={error} />;
   const e = data.entitlements; const t = data.totals;
-  const balance = data.ledger[0]?.balanceAfter ?? 0;
+  const balance = data.balance ?? data.ledger[0]?.balanceAfter ?? 0;
   const requestedPlan = (data.plans as CheckoutPlan[]).find((p) => p.id === requested && p.priceTzs >= 500);
   const buyingLower = requestedPlan && requestedPlan.priceTzs < e.plan.priceTzs &&
     new Date(e.subscription?.currentPeriodEnd ?? 0).getTime() > Date.now();
@@ -77,7 +79,7 @@ export default function Billing() {
           <Button size="sm" variant="ghost" onClick={async () => { if (confirm("Switch to Free at the end of the current period? Your projects are kept.")) { await api.post("/billing/change", { action: "cancel" }); reload(); } }}>Cancel at period end</Button>
         </div>
       )}
-      {watch && <PaymentWatcher key={watch} id={watch} onApplied={updateAccount} onDone={() => { updateParam("payment", null); updateAccount(); }} />}
+      {watch && <PaymentWatcher key={watch} id={watch} onApplied={updateAccount} onDone={() => { updateParam("payment", null); setTab("payments"); updateAccount(); }} />}
       {requested && !watch && !coinRequested && !checkoutPlan && (
         <div className="mt-4"><Notice tone="warn">
           {buyingLower ? "Your current plan is still active. Choose a lower plan when your current period ends."
@@ -113,7 +115,7 @@ export default function Billing() {
           <table className="w-full text-sm"><thead className="text-left text-subtle text-[12px]"><tr><th className="p-3 font-normal">When</th><th className="font-normal">Purchase</th><th className="font-normal">Method</th><th className="font-normal">Amount</th><th className="font-normal">Status</th><th className="font-normal pr-3">Reference</th></tr></thead>
             <tbody>{data.payments.map((p: any) => (
               <tr key={p.id} className="border-t border-line"><td className="p-3 whitespace-nowrap text-muted">{fmtDate(p.createdAt)}</td><td>{isTopUp(p) ? coinPurchaseLabel(p) : <>{p.planId} <span className="text-subtle">· {p.purpose}</span></>}</td><td>{p.method === "mobile_money" ? `Mobile money ${p.phoneMasked ?? ""}` : "Hosted checkout"}{p.channelProvider ? ` · ${p.channelProvider}` : ""}</td>
-                <td>{tzs(p.amount)}</td><td><StatusBadge status={p.status} />{p.failureReason && <p className="text-[12px] text-bad">{p.failureReason}</p>}{["created", "pending"].includes(p.status) && <button className="text-[12px] text-cyan block" onClick={() => updateParam("payment", p.id)}>Check status</button>}</td>
+                <td>{tzs(p.amount)}</td><td><StatusBadge status={p.status} />{p.failureReason && <p className="text-[12px] text-bad">{p.failureReason}</p>}{paymentNeedsCheck(p) && <button className="text-[12px] text-cyan block" onClick={() => updateParam("payment", p.id)}>Check status</button>}</td>
                 <td className="pr-3 font-mono text-[12px] text-subtle">{p.providerReference?.slice(0, 18) ?? "—"}</td></tr>))}</tbody></table>
         )}
       </Card>
@@ -223,27 +225,67 @@ function CoinsCheckout({ onClose, onStarted }: { onClose: () => void; onStarted:
 }
 
 function PaymentWatcher({ id, onDone, onApplied }: { id: string; onDone: () => void; onApplied: () => void }) {
+  const { me } = useAuth();
+  const draft = readEntry();
   const [p, setP] = useState<any>(null);
-  const [n, setN] = useState(0);
+  const [cycle, setCycle] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const valid = validPaymentId(id);
   useEffect(() => {
-    let stop = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      try { const r = await api.get(`/billing/payments/${id}`); if (stop) return; setP(r); if (["completed", "failed", "voided", "expired"].includes(r.status) && (r.status !== "completed" || r.appliedAt)) { if (r.appliedAt) onApplied(); return; } } catch { /* retry */ }
-      if (!stop) retry = setTimeout(() => setN((x) => x + 1), 6000);
-    };
-    tick();
-    return () => { stop = true; clearTimeout(retry); };
-  }, [id, n, onApplied]);
-  if (!p) return <Spinner label="Checking payment status…" />;
-  const final = ["failed", "voided", "expired"].includes(p.status) || (p.status === "completed" && !!p.appliedAt);
+    if (!valid) return;
+    let cancelled = false, attempts = 0, errors = 0;
+    const start = Date.now();
+    const controller = new AbortController();
+    let retry: ReturnType<typeof setTimeout>;
+    const deadline = setTimeout(() => {
+      controller.abort();
+      clearTimeout(retry);
+      setPaused(true);
+    },120000);
+    async function tick() {
+      if (cancelled || controller.signal.aborted) return;
+      attempts++;
+      try {
+        const r = await api.get("/billing/payments/"+id, controller.signal);
+        if (cancelled || controller.signal.aborted) return;
+        if (r?.id !== id || (!paymentFinal(r) && !paymentNeedsCheck(r))) throw new Error("Invalid payment response");
+        errors = 0;
+        setP(r);
+        if (paymentFinal(r)) {
+          clearTimeout(deadline);
+          if (r.status==="completed" && r.appliedAt) onApplied();
+          return;
+        }
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        errors++;
+      }
+      if (stopChecking(attempts,errors,Date.now()-start)) {
+        clearTimeout(deadline);
+        setPaused(true);
+      } else retry = setTimeout(tick,6000);
+    }
+    void tick();
+    return () => { cancelled=true; controller.abort(); clearTimeout(retry); clearTimeout(deadline); };
+  },[id,valid,cycle,onApplied]);
+  const close = <button className="underline" onClick={onDone}>View payment history</button>;
+  if (!valid) return <Notice tone="warn">This payment link is invalid. {close}</Notice>;
+  if (paused) return <Notice tone="warn">
+    <div role="status" className="break-all">Automatic checks paused. This does not cancel the payment. If money was deducted, do not pay again. Keep this ID for support: {id}</div>
+    <div className="flex flex-wrap gap-4 mt-2"><button className="underline" onClick={()=>{setPaused(false); setCycle(x=>x+1);}}>Check again</button>{close}</div>
+  </Notice>;
+  if (!p) return <div><Spinner label="Checking payment status…" />{close}</div>;
+  const final = paymentFinal(p);
   const topUp = isTopUp(p);
   return (
     <div className="mt-4">
-      <Notice tone={p.status === "completed" ? "ok" : final ? "bad" : "info"}>
+      <Notice tone={p.status === "completed" && p.appliedAt ? "ok" : final ? "bad" : "info"}>
         {p.status === "completed" ? (p.appliedAt ? topUp ? `Payment confirmed. ${coinPurchaseLabel(p)} added to your balance.` : "Payment confirmed. Your package is active." : topUp ? "Payment confirmed. Adding Coins to your balance…" : "Payment confirmed. Activating your package…")
           : final ? <>Payment {p.status}. {p.failureReason} {topUp ? <Link to={COIN_TOP_UP_PATH} className="underline">Try buying Coins again</Link> : <>You can choose a plan again on <Link to="/pricing" className="underline">Pricing</Link>.</>}</>
           : <span className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" />Waiting for confirmation from Snippe. {p.method === "mobile_money" ? `Approve the prompt on your phone${p.phoneMasked ? ` (${p.phoneMasked})` : ""}.` : verifiedCheckoutUrl(p.checkoutUrl) ? <a href={verifiedCheckoutUrl(p.checkoutUrl)!} className="underline">Open Snippe checkout</a> : "Check your payment before trying again."}</span>}
+        {!final && <div className="mt-2">{close}</div>}
+        {p.appliedAt && p.status==="completed" && draft?.pending && me?.user.id && draft.ownerId===me.user.id &&
+          <Link className="block underline mt-2" to="/build">Return to your saved draft</Link>}
         {final && <button className="ml-2 text-cyan" onClick={onDone}>Dismiss</button>}
       </Notice>
     </div>
