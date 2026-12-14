@@ -26,9 +26,9 @@ ${demo ? '<script type="module">'+barazaClient(true)+'</script>' : '<script type
 }
 
 export function barazaClient(demo = false) {
-  return (demo ? "const db=null, demo=true;" : `
+  return (demo ? "const db=null, demo=true, table=null;" : `
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./kikoa.config.js";
-const demo=false;
+const demo=false, table="baraza_entries";
 const db=SUPABASE_URL && SUPABASE_ANON_KEY
   ? (await import("https://esm.sh/@supabase/supabase-js@2")).createClient(SUPABASE_URL,SUPABASE_ANON_KEY)
   : null;`) + `
@@ -52,7 +52,7 @@ async function refresh(){
     let data;
     if(demo)data=rows.filter(r=>r.recipient===peer).slice(0,limit+1);
     else{
-      let q=db.from("baraza_entries").select("id,sender,recipient,body,created_at");
+      let q=db.from(table).select("id,sender,recipient,body,created_at");
       q=direct?q.or("and(sender.eq."+uid+",recipient.eq."+peer+"),and(sender.eq."+peer+",recipient.eq."+uid+")"):q.is("recipient",null);
       const result=await q.order("created_at",{ascending:false}).order("id",{ascending:false}).limit(limit+1);
       if(result.error)throw result.error;
@@ -99,7 +99,7 @@ function subscribe(){
   try {
     const current=db.channel("baraza-"+uid);
     channel=current;
-    current.on("postgres_changes",{event:"INSERT",schema:"public",table:"baraza_entries"},()=>{
+    current.on("postgres_changes",{event:"INSERT",schema:"public",table},()=>{
       if(channel===current)requestUpdate();
     }).subscribe(status=>{
       if(channel!==current)return;
@@ -126,7 +126,7 @@ $("send").onsubmit=async e=>{
   try{
     const row={sender,recipient:peer,body};
     if(demo)rows.unshift({...row,created_at:new Date()});
-    else{const result=await db.from("baraza_entries").insert(row);if(result.error)throw result.error}
+    else{const result=await db.from(table).insert(row);if(result.error)throw result.error}
     if(uid===sender&&target()===peer){
       if(box.value.trim()===body)box.value="";
       if(!demo)note("");

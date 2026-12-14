@@ -19,6 +19,7 @@ import { getSetting } from "../settings.ts";
 import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
 import { runStaticChecks, summarize } from "../engine/qa.ts";
+import { templateExportFiles, templateFileContent } from "../engine/template-export.ts";
 import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
 import { attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
 import { resolveReferences } from "../attachments.ts";
@@ -315,7 +316,10 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
   const u = userOf(c);
   const list = await asUser(u.id, async (tx) => {
     await projectFor(tx, u.id, c.req.param("id"));
-    return tx.select().from(messages).where(eq(messages.projectId, c.req.param("id"))).orderBy(asc(messages.createdAt)).limit(200);
+    // Fetch the newest messages, then restore chronological order for the chat transcript.
+    const recent = await tx.select().from(messages).where(eq(messages.projectId, c.req.param("id")))
+      .orderBy(desc(messages.createdAt), desc(messages.id)).limit(200);
+    return recent.reverse();
   });
   return ok(c, list);
 });
@@ -412,10 +416,15 @@ projectRoutes.get("/projects/:id/files/content", async (c) => {
   const u = userOf(c);
   const path = normalizePath(c.req.query("path") ?? "");
   const f = await asUser(u.id, async (tx) => {
-    await projectFor(tx, u.id, c.req.param("id"));
+    const { project, level } = await projectFor(tx, u.id, c.req.param("id"));
     const [f] = await tx.select().from(projectFiles).where(and(eq(projectFiles.projectId, c.req.param("id")), eq(projectFiles.path, path)));
     if (!f) throw notFound("File");
-    return f;
+    if (level === "admin") return f;
+    let content: string | undefined;
+    try { content = templateFileContent(await filesMap(tx, project.id), path, level); }
+    catch { throw forbidden("Ask a project administrator to review this file's private setup material."); }
+    if (content === undefined) throw notFound("File");
+    return { ...f, content, sizeBytes: Buffer.byteLength(content), sha: createHash("sha256").update(content).digest("hex") };
   });
   return ok(c, f);
 });
@@ -539,7 +548,10 @@ projectRoutes.post("/projects/:id/github", rateLimit("github", 6, 60_000), async
     return { project, files: await filesMap(tx, project.id) };
   });
   if (!Object.keys(files).length) throw bad("The project has no files yet.");
-  const r = await syncToGitHub(u.id, { repo: input.repo, files, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
+  let exportedFiles: Record<string, string>;
+  try { exportedFiles = templateExportFiles(files); }
+  catch { throw bad("A private owner setup code appears in an export filename. Rename that file before syncing."); }
+  const r = await syncToGitHub(u.id, { repo: input.repo, files: exportedFiles, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
   await asSystem((tx) => tx.update(projects).set({ settings: { ...(project.settings as any), github: { repo: r.repo, lastSha: r.sha, syncedAt: new Date().toISOString() } } }).where(eq(projects.id, project.id)));
   await audit({ actorId: u.id, action: "github.sync", targetType: "project", targetId: project.id, metadata: { repo: r.repo } });
   return ok(c, r);

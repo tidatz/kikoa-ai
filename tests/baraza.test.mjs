@@ -22,3 +22,10 @@ test("gallery keeps demo credentials and writes offline",()=>{
 test("all gallery templates still render standalone HTML",()=>{
   for(const t of ENTRY_TEMPLATES) assert.match(starterSource(t.id),/<!doctype html>/i);
 });
+
+test("offline gallery code does not require a production database binding", async()=>{
+  const {projectTemplateContracts}=await import("../server/engine/template-contracts.ts");
+  const project={id:"visual",settings:{starter:{id:"baraza",backend:"none"}}};
+  assert.deepEqual(projectTemplateContracts(project,{"index.html":starterSource("baraza")}),[]);
+  assert.equal(projectTemplateContracts(project,barazaFiles())[0]?.id,"baraza");
+});

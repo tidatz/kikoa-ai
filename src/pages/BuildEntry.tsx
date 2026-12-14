@@ -274,7 +274,7 @@ function BuildScreen() {
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">{preview.id === "baraza" ? "Local demo. Connect Supabase and apply the migration after copying." : "Interactive preview. No bookings, orders or payments are submitted here."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{!signedIn ? "Interactive preview only. Database features depend on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>
