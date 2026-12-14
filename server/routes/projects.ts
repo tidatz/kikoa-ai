@@ -1,3 +1,4 @@
+import { socialFeatures } from "../engine/social.ts";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -18,6 +19,7 @@ import { getSetting } from "../settings.ts";
 import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
 import { runStaticChecks, summarize } from "../engine/qa.ts";
+import { templateExportFiles, templateFileContent } from "../engine/template-export.ts";
 import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
 import { attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
 import { resolveReferences } from "../attachments.ts";
@@ -133,7 +135,7 @@ const NewProject = z.object({
   projectType: z.string().max(60).optional(),
   orgId: z.string().uuid().optional(),
   entryId: z.string().uuid().optional(),
-  entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline"]).optional(),
+  entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline","baraza"]).optional(),
   entryMaxCoins: z.number().int().nonnegative().max(100000).optional(),
   references: ReferenceInput,
 });
@@ -165,6 +167,8 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
       if (existing) {
         const [saved] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, existing.id), eq(projectSpecs.version, 1)));
         if (!saved) throw conflict("The initial project specification is unavailable.");
+        const approved = (saved.brief as any)?.entryMaxCoins;
+        if (typeof approved === "number" && approved < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Review the current price before starting a new draft.");
         return { project: existing, spec: saved };
       }
     }
@@ -174,6 +178,14 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
     if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
     if (entryProjectId && input.entryMaxCoins !== undefined && input.entryMaxCoins < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Reload this page to see the current price.");
+    // A first prompt can include both planning and building. Check affordability
+    // before allocating a project slot. The reservation still locks the balance.
+    if (entryProjectId) {
+      const needed = pricing.plan + (input.entryMaxCoins === undefined ? 0 : pricing.build);
+      const [wallet] = await tx.select({balance:coinAccounts.balance}).from(coinAccounts).where(eq(coinAccounts.userId,u.id));
+      const balance = wallet?.balance ?? 0;
+      if (balance < needed) throw payment(`This project needs ${needed} AI Coins. Your balance is ${balance}.`, {reason:"balance",needed,balance});
+    }
     const [project] = await tx.insert(projects).values({
       ...(entryProjectId ? { id: entryProjectId } : {}),
       ownerId: u.id, orgId: input.orgId ?? null, name: input.name, slug: `${slugify(input.name)}-${randomToken(3)}`,
@@ -304,7 +316,10 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
   const u = userOf(c);
   const list = await asUser(u.id, async (tx) => {
     await projectFor(tx, u.id, c.req.param("id"));
-    return tx.select().from(messages).where(eq(messages.projectId, c.req.param("id"))).orderBy(asc(messages.createdAt)).limit(200);
+    // Fetch the newest messages, then restore chronological order for the chat transcript.
+    const recent = await tx.select().from(messages).where(eq(messages.projectId, c.req.param("id")))
+      .orderBy(desc(messages.createdAt), desc(messages.id)).limit(200);
+    return recent.reverse();
   });
   return ok(c, list);
 });
@@ -384,13 +399,13 @@ projectRoutes.post("/jobs/:jobId/resume", async (c) => {
   // A resumed build is a new job that continues pending tasks; finished tasks are copied, not regenerated.
   const { job: next } = await enqueueJob({
     userId: u.id, projectId: job.projectId, kind: "build", input: job.input as any, idempotencyKey: `resume:${job.id}`, coins: pricing.build, reason: "Resume build", origin: origin(c),
-    beforeTrigger: (nextId) => asSystem(async (tx) => {
+    beforeTrigger: async (nextId, tx) => {
       const done = await tx.select().from(tasks).where(eq(tasks.jobId, job.id));
       if (done.length) {
         await tx.insert(tasks).values(done.map((t: any) => ({ projectId: t.projectId, jobId: nextId, seq: t.seq, agentRole: t.agentRole, title: t.title, description: t.description, files: t.files,
           status: t.status === "done" ? "done" : "pending", result: t.status === "done" ? t.result : null })));
       }
-    }),
+    },
   });
   return ok(c, { jobId: next.id }, 202);
 });
@@ -401,10 +416,15 @@ projectRoutes.get("/projects/:id/files/content", async (c) => {
   const u = userOf(c);
   const path = normalizePath(c.req.query("path") ?? "");
   const f = await asUser(u.id, async (tx) => {
-    await projectFor(tx, u.id, c.req.param("id"));
+    const { project, level } = await projectFor(tx, u.id, c.req.param("id"));
     const [f] = await tx.select().from(projectFiles).where(and(eq(projectFiles.projectId, c.req.param("id")), eq(projectFiles.path, path)));
     if (!f) throw notFound("File");
-    return f;
+    if (level === "admin") return f;
+    let content: string | undefined;
+    try { content = templateFileContent(await filesMap(tx, project.id), path, level); }
+    catch { throw forbidden("Ask a project administrator to review this file's private setup material."); }
+    if (content === undefined) throw notFound("File");
+    return { ...f, content, sizeBytes: Buffer.byteLength(content), sha: createHash("sha256").update(content).digest("hex") };
   });
   return ok(c, f);
 });
@@ -471,7 +491,7 @@ projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), as
     const { project } = await projectFor(tx, u.id, c.req.param("id"));
     const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
     const files = await filesMap(tx, project.id);
-    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages: ((spec?.requirements as any)?.pages ?? []) });
+    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []) });
     const s = summarize(checks);
     const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();
     return row;
@@ -528,7 +548,10 @@ projectRoutes.post("/projects/:id/github", rateLimit("github", 6, 60_000), async
     return { project, files: await filesMap(tx, project.id) };
   });
   if (!Object.keys(files).length) throw bad("The project has no files yet.");
-  const r = await syncToGitHub(u.id, { repo: input.repo, files, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
+  let exportedFiles: Record<string, string>;
+  try { exportedFiles = templateExportFiles(files); }
+  catch { throw bad("A private owner setup code appears in an export filename. Rename that file before syncing."); }
+  const r = await syncToGitHub(u.id, { repo: input.repo, files: exportedFiles, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
   await asSystem((tx) => tx.update(projects).set({ settings: { ...(project.settings as any), github: { repo: r.repo, lastSha: r.sha, syncedAt: new Date().toISOString() } } }).where(eq(projects.id, project.id)));
   await audit({ actorId: u.id, action: "github.sync", targetType: "project", targetId: project.id, metadata: { repo: r.repo } });
   return ok(c, r);

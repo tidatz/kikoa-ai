@@ -1,7 +1,8 @@
+import { matchesReservedCheckout } from "../billing/checkout-recovery.ts";
 import { Hono } from "hono";
 import { z } from "zod";
 import { desc, eq, and, inArray, isNull, sql } from "drizzle-orm";
-import { payments, subscriptionPlans, subscriptions, coinTransactions, webhookEvents, projects } from "../../db/schema.ts";
+import { coinAccounts, payments, subscriptionPlans, subscriptions, coinTransactions, webhookEvents, projects } from "../../db/schema.ts";
 import { asSystem, asUser, type Tx } from "../db.ts";
 import { body, ok, bad, conflict, notFound, unavailable, providerError } from "../http.ts";
 import { userOf, type AuthUser } from "../auth.ts";
@@ -39,6 +40,7 @@ billingRoutes.get("/billing", async (c) => {
   const data = await asUser(u.id, async (tx) => {
     const ent = await entitlements(tx, u.id);
     const plans = await tx.select().from(subscriptionPlans).where(eq(subscriptionPlans.isActive, true)).orderBy(subscriptionPlans.sort);
+    const [account] = await tx.select({ balance: coinAccounts.balance }).from(coinAccounts).where(eq(coinAccounts.userId, u.id));
     const pays = await tx.select().from(payments).where(eq(payments.userId, u.id)).orderBy(desc(payments.createdAt)).limit(50);
     const ledger = await tx.select({ t: coinTransactions, projectName: projects.name }).from(coinTransactions)
       .leftJoin(projects, eq(projects.id, coinTransactions.projectId)).where(eq(coinTransactions.userId, u.id)).orderBy(desc(coinTransactions.createdAt)).limit(200);
@@ -51,6 +53,7 @@ billingRoutes.get("/billing", async (c) => {
     const tokens: any = await tx.execute(sql`select coalesce(sum(input_tokens),0)::int as input, coalesce(sum(output_tokens),0)::int as output, count(*)::int as calls
       from usage_ledger where user_id = ${u.id} and created_at > now() - interval '30 days'`);
     return {
+      balance: account?.balance,
       entitlements: { plan: ent.plan, state: ent.state, dailyCap: ent.dailyCap, monthlyCap: ent.monthlyCap, subscription: ent.subscription },
       plans: plans.map((p: any) => ({ ...p, configured: isPlanConfigured(p) })), payments: pays.map(publicPayment),
       ledger: ledger.map((r: any) => ({ ...r.t, projectName: r.projectName })), totals: (totals.rows ?? totals)[0], tokens: (tokens.rows ?? tokens)[0],
@@ -184,6 +187,7 @@ billingRoutes.post("/billing/coins/checkout", rateLimit("checkout", 6, 60_000), 
 const lastPoll = new Map<string, number>();
 billingRoutes.get("/billing/payments/:id", async (c) => {
   const u = userOf(c);
+  if (!z.string().uuid().safeParse(c.req.param("id")).success) throw notFound("Payment");
   const [p] = await asUser(u.id, (tx) => tx.select().from(payments).where(and(eq(payments.id, c.req.param("id")), eq(payments.userId, u.id))));
   if (!p) throw notFound("Payment");
   // Delayed webhook fallback: confirm directly with Snippe (throttled per payment).
@@ -264,13 +268,13 @@ webhookRoutes.post("/webhooks/snippe", async (c) => {
     try {
       const session = await getSession(accepted.reference);
       const savedId = session.metadata?.kikoa_payment_id;
-      if (session.reference === accepted.reference && session.metadata?.purchase_type === "coin_topup" &&
+      if (session.reference === accepted.reference &&
           typeof savedId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(savedId)) {
         const [reserved] = await asSystem((tx) => tx.select().from(payments).where(and(
           eq(payments.id, savedId), eq(payments.provider, "snippe"), eq(payments.method, "checkout"),
-          eq(payments.purpose, "coin_topup"), eq(payments.status, "created"), isNull(payments.providerReference),
+          eq(payments.status, "created"), isNull(payments.providerReference),
         )));
-        payment = reserved;
+        if (reserved && matchesReservedCheckout(session, accepted.reference, reserved)) payment = reserved;
       }
     } catch {
       return c.json({ ok: false }, 503);

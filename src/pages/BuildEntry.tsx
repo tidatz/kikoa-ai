@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, ArrowUp, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
+import { ArrowRight, ArrowUp, ShoppingBag, CalendarDays, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
 import { starterSource } from "../lib/starter-source";
@@ -33,6 +33,7 @@ function BuildScreen() {
   const [fileError, setFileError] = useState("");
   const [missingFiles, setMissingFiles] = useState(false);
   const [storageOK, setStorageOK] = useState(true);
+  const [funding, setFunding] = useState<"balance"|"plan"|null>(null);
   const [templateError, setTemplateError] = useState("");
   const copyId = useRef<{template: string; id: string} | null>(null);
   const fileKey = useRef(draft.attachmentDraftId);
@@ -66,7 +67,19 @@ function BuildScreen() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [price, setPrice] = useState<number | null>(null);
-  useEffect(() => { let active = true; api.get<{ plan:number; build:number }>("/public/entry-pricing").then(p => { if (active && Number.isSafeInteger(p.plan + p.build)) setPrice(p.plan + p.build); }).catch(() => {}); return () => { active = false; }; }, []);
+  const [pricingError,setPricingError] = useState(false);
+  const [reloadPrice,setReloadPrice] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = setTimeout(()=>controller.abort(),12000);
+    let active = true;
+    setPricingError(false);
+    api.get<{plan:number;build:number}>("/public/entry-pricing",controller.signal).then(p=>{
+      if (![p.plan,p.build,p.plan+p.build].every(v=>Number.isSafeInteger(v)&&v>=0)) throw Error("Invalid price");
+      if (active) setPrice(p.plan+p.build);
+    }).catch(()=>{if(active)setPricingError(true)}).finally(()=>clearTimeout(timeout));
+    return ()=>{active=false;clearTimeout(timeout);controller.abort()};
+  },[reloadPrice]);
   const submitting = useRef(false);
   const resumed = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -87,7 +100,7 @@ function BuildScreen() {
   };
   const update = (idea: string, template: string) => {
     const d = { ...draft, id: draft.pending ? emptyEntry().id : draft.id, idea, template, pending: false };
-    store(d); setStatus("");
+    store(d); setStatus(""); setFunding(null);
   };
   const saveFiles = async (next: File[], notes: string[] = []) => {
     if (selectionLock.current || submitting.current) return;
@@ -119,7 +132,7 @@ function BuildScreen() {
   };
   const start = useCallback(async (d: EntryDraft, selectedFiles: File[]) => {
     if (submitting.current) return;
-    submitting.current = true; setBusy(true); setStatus("");
+    submitting.current = true; setBusy(true); setStatus(""); setFunding(null);
     const t = ENTRY_TEMPLATES.find(item => item.id === d.template);
     try {
       if (d.attachmentCount && d.attachmentCount !== selectedFiles.length) throw new Error("Your saved files could not be restored. Replace them, or remove missing attachments to send the prompt.");
@@ -138,6 +151,7 @@ function BuildScreen() {
       if (d.attachmentDraftId) void saveEntryFiles(d.attachmentDraftId, []).catch(() => {});
       nav(`/app/projects/${r.project.id}`, { replace: true });
     } catch (e) {
+      if (e instanceof ApiError && e.status===402) setFunding(e.details?.reason==="balance"?"balance":"plan");
       setStatus(e instanceof Error ? e.message : "Could not open the project. Your idea is saved, so you can try again.");
     } finally { submitting.current = false; setBusy(false); }
   }, [nav]);
@@ -201,8 +215,11 @@ function BuildScreen() {
     </div></header>
     <section className="k-entry-hero">
       <div className="k-entry-stage">
-        <h1 className="sr-only">What will you build?</h1>
-        <img className="k-entry-heading" src="/kikoa/heading.webp" width="577" height="172" alt="" fetchPriority="high" />
+        <div className="k-intro">
+          <p>ONE PROMPT. ONE SYSTEM.</p>
+          <h1>What will you build<span> today?</span></h1>
+          <div>Describe a website or app in English or Kiswahili.</div>
+        </div>
         <form className="k-entry-composer" onSubmit={submit}>
           {draft.template && <button type="button" className="k-entry-chip" onClick={() => update(draft.idea, "")} aria-label="Remove selected template">{ENTRY_TEMPLATES.find(t => t.id === draft.template)?.name} <X size={13} /></button>}
           <textarea ref={input} value={draft.idea} onChange={e => update(e.target.value, draft.template)}
@@ -214,12 +231,25 @@ function BuildScreen() {
           <AttachmentPicker wrapperClassName="k-entry-add" className="k-entry-add-button" disabled={!ready || busy || staging} onSelect={chooseAttachments} />
           <button type="submit" className="k-entry-send" ref={sendButton} disabled={!ready || busy || staging} aria-label="Send first prompt"><ArrowUp aria-hidden /></button>
         </form>
-        {signedIn && price !== null && <p className="k-entry-status">Planning and the first build use up to {price} AI Coins.</p>}
+        {pricingError && <p role="alert" className="k-entry-status">AI Coin pricing is unavailable. <button className="underline" onClick={()=>{setStatus("");setReloadPrice(n=>n+1)}}>Try again</button></p>}
+        {!draft.idea.trim() && <div className="k-ideas" aria-label="Example prompts">
+          {([
+            [ShoppingBag,"Online store","Build a mobile store with a product catalogue, stock tracking and an order dashboard."],
+            [CalendarDays,"Bookings","Nijengee mfumo wa kuweka miadi na kalenda ya nafasi zilizo wazi kwa saluni."],
+            [MessagesSquare,"Chat app","Create a real-time chat app with private conversations, sign-in and searchable message history."]
+          ] as const).map(([Icon,label,idea])=><button type="button" key={label} disabled={busy||!ready} onClick={()=>{update(idea,"");input.current?.focus()}}><Icon size={16} aria-hidden/>{label}</button>)}
+        </div>}
+        {price !== null && <p className="k-entry-status">Planning and the first build use up to {price} AI Coins.</p>}
         {staging && <p className="k-entry-status" role="status">Preparing attachments…</p>}
         {fileError && <p className="k-entry-status" role="alert">{fileError}</p>}
         {missingFiles && <p className="k-entry-status" role="alert">The saved attachments aren’t available in this browser. Reattach them, or <button type="button" className="k-entry-inline" onClick={() => void saveFiles([])}>remove missing attachments</button>.</p>}
         {busy && <p className="k-entry-status" role="status">Opening your project…</p>}
         {status && <p className="k-entry-status" role="alert">{status}</p>}
+        {funding && <p className="k-entry-status">
+          {funding==="balance" && <><Link className="underline" to={COIN_TOP_UP_PATH}>Buy AI Coins</Link>{" · "}</>}
+          <Link className="underline" to="/pricing">Compare plans</Link>
+          {" · "}Return here to review your draft before sending.
+        </p>}
       </div>
     </section>
     <EntryRecent enabled={ready && signedIn} />
@@ -230,20 +260,21 @@ function BuildScreen() {
       </div>
       <div className="k-entry-grid">
         {ENTRY_TEMPLATES.filter(t => filter === "All" || t.category === filter).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
-          {t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
+          {t.id === "baraza" ? <div className="k-thumb k-thumb-baraza"><MessagesSquare /><span>Baraza</span></div> : t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
           : <img className={`k-thumb k-thumb-${t.id}`} src={`/kikoa/${t.id}.webp`} alt="" width="267" height="200" />}
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
           <span className="k-template-kind">{t.kind}</span>
         </button>)}
       </div>
     </section>
+    <footer className="k-entry-foot"><Link to="/pricing">Pricing</Link><Link to="/terms">Terms</Link><Link to="/privacy">Privacy</Link></footer>
     <dialog ref={dialog} className={`k-entry-dialog ${preview ? "k-entry-preview" : ""}`} onCancel={e => { e.preventDefault(); close(); }} aria-labelledby="k-dialog-title">
       <div className="k-entry-dialog-head"><div><h2 id="k-dialog-title">{preview?.name ?? "Create an account to build your project."}</h2>{preview && <p>{preview.kind}</p>}</div>
         <button type="button" className="k-close" onClick={close} aria-label="Close"><X size={22} /></button></div>
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">Interactive preview. No bookings, orders or payments are submitted here.</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{!signedIn ? "Interactive preview only. Database features depend on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>

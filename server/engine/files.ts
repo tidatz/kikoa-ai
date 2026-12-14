@@ -4,6 +4,7 @@ import type { Tx } from "../db.ts";
 import { sha256 } from "../crypto.ts";
 import { bad } from "../http.ts";
 import { RESERVED_CONFIG } from "./registry.ts";
+import { preserveTemplateBootstrap, templateExportFiles } from "./template-export.ts";
 
 export type FileOp =
   | { op: "write"; path: string; content: string }
@@ -48,20 +49,28 @@ export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits:
       delete current[path];
       results.push({ path, op: "delete", ok: true });
     } else if (op.op === "write") {
-      current[path] = op.content;
+      try { current[path] = preserveTemplateBootstrap(path, current[path], op.content); }
+      catch (error) { results.push({ path, op: "write", ok: false, error: (error as Error).message }); continue; }
       results.push({ path, op: "write", ok: true });
     } else {
       let content = current[path];
       if (content == null) { results.push({ path, op: "patch", ok: false, error: "file does not exist" }); continue; }
       let failed: string | undefined;
       for (const e of op.edits) {
-        const idx = content.indexOf(e.find);
-        if (idx < 0) { failed = `search text not found: ${e.find.slice(0, 80)}`; break; }
-        if (content.indexOf(e.find, idx + 1) >= 0) { failed = `search text matches more than once: ${e.find.slice(0, 80)}`; break; }
+        let idx = content.indexOf(e.find);
+        // AI and non-admin editors see redacted bootstrap comments. Match that
+        // source view when needed; restore the original private comment below.
+        if (idx < 0) {
+          const visible = templateExportFiles({ ...current, [path]: content })[path];
+          if (visible.indexOf(e.find) >= 0) { content = visible; idx = content.indexOf(e.find); }
+        }
+        if (idx < 0) { failed = "search text not found"; break; }
+        if (content.indexOf(e.find, idx + 1) >= 0) { failed = "search text matches more than once"; break; }
         content = content.slice(0, idx) + e.replace + content.slice(idx + e.find.length);
       }
       if (failed) { results.push({ path, op: "patch", ok: false, error: failed }); continue; }
-      current[path] = content;
+      try { current[path] = preserveTemplateBootstrap(path, current[path], content); }
+      catch (error) { results.push({ path, op: "patch", ok: false, error: (error as Error).message }); continue; }
       results.push({ path, op: "patch", ok: true });
     }
   }

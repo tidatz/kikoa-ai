@@ -1,10 +1,13 @@
 import * as acorn from "acorn";
 import { RESERVED_CONFIG } from "./registry.ts";
+import { templateBootstrapCodes } from "./template-export.ts";
+import { isPublicProjectFile } from "../infra/public-project-files.ts";
 
 export interface Check { id: string; name: string; status: "passed" | "failed" | "warning" | "skipped"; critical: boolean; detail: string; files?: string[] }
 
 const SECRET_PATTERNS: [RegExp, string][] = [
-  [/service_role/i, "Supabase service-role key reference"],
+  [/sb_secret_[0-9a-zA-Z_-]{16,}/, "Supabase secret key"],
+  [/whsec_[0-9a-zA-Z_-]{16,}/, "webhook signing secret"],
   [/sk_live_[0-9a-zA-Z]{10,}/, "live secret key"],
   [/snp_[0-9a-zA-Z]{16,}/, "Snippe API key"],
   [/-----BEGIN (RSA |EC )?PRIVATE KEY-----/, "private key"],
@@ -36,7 +39,7 @@ function resolveRef(from: string, ref: string) {
 /**
  * Deterministic quality checks — no AI tokens are spent. Generated code is parsed, never executed.
  */
-export function runStaticChecks(files: Record<string, string>, opts: { profile: string; requiredPages?: { name: string; path?: string }[] }): Check[] {
+export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[] }): Check[] {
   const checks: Check[] = [];
   const paths = Object.keys(files);
   const html = paths.filter((p) => p.endsWith(".html"));
@@ -98,9 +101,21 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     detail: noViewport.length ? `No viewport meta tag in: ${noViewport.join(", ")}` : hasResponsive ? "Viewport meta and responsive CSS present. Visual checks on real devices are still recommended." : "No media queries or fluid layout rules found." });
 
   const sec: string[] = [];
+  const bootstrapCodes = templateBootstrapCodes(files);
   for (const p of paths) {
+    // A SQL role grant or an Edge Function environment lookup is not an exposed key.
+    // These exact private source directories are excluded from both static publishers.
+    // Literal credentials above are still rejected in every source file.
+    const privateBackend = !p.split("/").some(part => !part || part.startsWith("."))
+      && /^supabase\/(?:(?:migrations|optional)\/[^/]+\.sql|functions\/[a-zA-Z0-9_./-]+\.[cm]?[jt]s)$/.test(p);
+    const browserSource = isPublicProjectFile(p) || (!privateBackend && /\.(?:[cm]?[jt]sx?|html?|vue|svelte)$/i.test(p));
+    if (browserSource && (/PRIVATE\s+OWNER\s+SETUP\s+CODE/i.test(files[p])
+      || bootstrapCodes.some(code => files[p].toLowerCase().includes(code)))) {
+      sec.push(`${p}: private owner setup material in browser source`);
+    }
     if (p === RESERVED_CONFIG) continue;
     for (const [re, label] of SECRET_PATTERNS) if (re.test(files[p])) sec.push(`${p}: ${label}`);
+    if (/service_role/i.test(files[p]) && !privateBackend) sec.push(`${p}: Supabase service-role reference in public or unsupported source`);
     if (/\beval\s*\(|new Function\s*\(/.test(files[p]) && /\.(m?js|html)$/.test(p)) sec.push(`${p}: dynamic code evaluation`);
     if (/<script[^>]+src=["']http:\/\//i.test(files[p])) sec.push(`${p}: script loaded over insecure http`);
   }
@@ -117,9 +132,22 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     const migrations = paths.filter((p) => p.startsWith("supabase/migrations/") && p.endsWith(".sql"));
     const sqlAll = migrations.map((p) => files[p]).join("\n");
     const tables = [...sqlAll.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)].map((m) => m[1]);
-    const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
-    const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[\\s\\S]*?\\son\\s+(?:public\\.)?"?${t}"?`, "i").test(sqlAll));
+    const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}\\b"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
+    const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[^;]*?\\son\\s+(?:public\\.)?"?${t}\\b"?`, "i").test(sqlAll));
     const issues = [...noRls.map((t) => `${t}: RLS not enabled`), ...noPolicy.map((t) => `${t}: no access policy`)];
+    if (opts.social?.length) {
+      const client = paths.filter(p => /\.(?:m?js|html)$/i.test(p) && p !== RESERVED_CONFIG);
+      const source = client.map(p => files[p]).join("\n");
+      const missing: string[] = [];
+      if (!tables.length) missing.push("Create application tables in supabase/migrations/ with RLS and access policies.");
+      if (!/\.auth\s*\.|\/auth\/v1\//.test(source)) missing.push("Connect the app to Supabase Auth.");
+      if (!/\.\s*(?:insert|upsert|rpc)\s*\(|\/rest\/v1\//.test(source)) missing.push("Persist user content through a database write.");
+      if (opts.social.includes("chat") && !/\.subscribe\s*\(|new\s+WebSocket\s*\(|setInterval\s*\(|new\s+EventSource\s*\(/.test(source)) missing.push("Connect incoming messages to a live subscription or polling.");
+      if (opts.social.includes("media") && !/\.upload(?:ToSignedUrl)?\s*\(|\/storage\/v1\//.test(source)) missing.push("Connect media uploads to storage.");
+      checks.push({ id: "social_backend", name: "Social backend integration signals", critical: true,
+        status: missing.length ? "failed" : "passed", files: [...migrations, ...client],
+        detail: missing.join("\n") || "Static signals present. Verify with separate users before publishing." });
+    }
     checks.push({ id: "sql_rls", name: "SQL contains RLS declarations and access policies", critical: true,
       status: !migrations.length ? "failed" : issues.length ? "failed" : "passed",
       detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });
@@ -135,6 +163,12 @@ function normalizePage(p: string) {
   if (x === "" || x.endsWith("/")) x += "index.html";
   if (!/\.[a-z0-9]+$/i.test(x)) x += ".html";
   return x;
+}
+
+/** React is checked by its build, but its source still passes the same credential gate before execution/publishing. */
+export function deploymentChecks(files: Record<string, string>, profile: string): Check[] {
+  const checks = runStaticChecks(files, { profile });
+  return profile === "vite-react" ? checks.filter(check => check.id === "security") : checks;
 }
 
 export function summarize(checks: Check[]) {

@@ -42,6 +42,4 @@ select json_build_object(
  'indexes', (select coalesce(json_agg(json_build_object('table', tablename, 'name', indexname, 'definition', indexdef)), '[]') from pg_indexes where schemaname = 'public')
 ) as schema`;
 
-export function isDestructive(sql: string) {
-  return /\b(drop\s+(table|schema|column|database)|truncate\b|delete\s+from\b|alter\s+table[\s\S]*?\bdrop\b)/i.test(sql);
-}
+export { isDestructive } from "./migration-guard.ts";

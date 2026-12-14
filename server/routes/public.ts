@@ -1,4 +1,7 @@
-import { projectDbModule } from "../infra/project-db-config.ts";
+import { checkedProjectDatabase } from "../infra/project-db-config.ts";
+import { browserDbModule } from "../infra/browser-db-config.ts";
+import { readZuriBinding } from "../infra/zuri-publishing.ts";
+import { serveProjectFiles as serve } from "../infra/serve-project.ts";
 import { Hono } from "hono";
 import { and, desc, eq, sql, lt, inArray } from "drizzle-orm";
 import { subscriptionPlans, projects, deployments, projectVersions, domains, payments, approvals } from "../../db/schema.ts";
@@ -59,37 +62,6 @@ publicRoutes.post("/api/internal/cron", async (c) => {
 
 /* ---------------------------------------------------------------- hosting & preview */
 
-const TYPES: Record<string, string> = {
-  html: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8",
-  json: "application/json", svg: "image/svg+xml", txt: "text/plain; charset=utf-8", xml: "application/xml", webmanifest: "application/manifest+json",
-  ico: "image/x-icon", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", map: "application/json", md: "text/plain; charset=utf-8",
-};
-
-// Sandboxed origins (CSP sandbox without allow-same-origin) cannot use localStorage; give generated apps an in-memory fallback.
-const STORAGE_SHIM = `<script>(function(){function m(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}["localStorage","sessionStorage"].forEach(function(n){try{window[n].getItem("x")}catch(e){try{Object.defineProperty(window,n,{value:m(),configurable:true})}catch(_){}}})})();</script>`;
-
-const SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-popups-to-escape-sandbox";
-
-function serve(files: Record<string, string>, subpath: string, opts: { sandboxed: boolean; cache: string; frameAncestors?: string }) {
-  let path = decodeURIComponent(subpath).replace(/^\/+/, "");
-  // Older generated projects were instructed to import this extension.
-  // Always serve the generated, environment-scoped JavaScript instead.
-  if (path === "kikoa.config.ts") path = RESERVED_CONFIG;
-  const candidates = path === "" || path.endsWith("/") ? [`${path}index.html`] : [path, `${path}.html`, `${path}/index.html`];
-  let found = candidates.find((p) => p in files);
-  let status = 200;
-  if (!found) { found = "404.html" in files ? "404.html" : undefined; status = 404; }
-  const headers: Record<string, string> = { "cache-control": opts.cache, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
-  if (opts.sandboxed) headers["content-security-policy"] = `${SANDBOX_CSP}${opts.frameAncestors ? `; frame-ancestors ${opts.frameAncestors}` : ""}`;
-  if (!found) return new Response("Not found", { status: 404, headers: { ...headers, "content-type": "text/plain" } });
-  const ext = found.split(".").pop()!.toLowerCase();
-  // A sandbox has an opaque origin; its own ES modules must load without credentials.
-  if (opts.sandboxed && status === 200 && ext !== "html") headers["access-control-allow-origin"] = "*";
-  let content = files[found];
-  if (ext === "html" && opts.sandboxed) content = content.replace(/<head([^>]*)>/i, (m) => `${m}${STORAGE_SHIM}`);
-  return new Response(content, { status, headers: { ...headers, "content-type": TYPES[ext] ?? "application/octet-stream" } });
-}
-
 const cache = new Map<string, { files: Record<string, string>; at: number }>();
 async function cached(key: string, load: () => Promise<Record<string, string> | null>) {
   const hit = cache.get(key);
@@ -105,8 +77,12 @@ async function liveFiles(projectId: string, deploymentId?: string) {
     : tx.select().from(deployments).where(and(eq(deployments.projectId, projectId), eq(deployments.provider, "kikoa"), eq(deployments.environment, "production"), eq(deployments.status, "live"))).orderBy(desc(deployments.createdAt)).limit(1));
   if (!d) return null;
   const [v] = await asSystem((tx) => tx.select().from(projectVersions).where(eq(projectVersions.id, d.versionId)));
-  if (!v) return null;
-  return { ...(v.files as Record<string, string>), [RESERVED_CONFIG]: await projectDbModule(d.projectId, d.environment === "production" ? "production" : "development") };
+  if (!v || v.projectId !== d.projectId) return null;
+  const files = v.files as Record<string, string>;
+  const checked = await checkedProjectDatabase(d.projectId, files, d.environment === "production" ? "production" : "development", {
+    expectedBinding: readZuriBinding(d.logs), requireBinding: d.environment === "production",
+  });
+  return { ...files, [RESERVED_CONFIG]: browserDbModule(checked.config) };
 }
 
 publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
@@ -116,7 +92,7 @@ publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
     return new Response("Preview link expired. Reopen the preview from the KIKOA workspace.", { status: 403 });
   }
   const files = await asSystem((tx) => filesMap(tx, projectId));
-  files[RESERVED_CONFIG] = await projectDbModule(projectId, "development");
+  files[RESERVED_CONFIG] = browserDbModule((await checkedProjectDatabase(projectId, files, "development")).config);
   const prefix = `/preview/${projectId}/${token}/`;
   return serve(files, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", frameAncestors: "'self'" });
 });

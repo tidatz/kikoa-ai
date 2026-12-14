@@ -1,0 +1,13 @@
+{
+  "name": "kikoa-zuri-local-test-tools",
+  "private": true,
+  "description": "Optional local regression tools; excluded from the application dependency tree.",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@embedded-postgres/linux-x64": "16.16.0-beta.19",
+    "@sparticuz/chromium": "158.0.1",
+    "pg": "8.23.1",
+    "playwright": "1.62.1"
+  }
+}

@@ -2,12 +2,12 @@ import { lazy, Suspense, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router";
 import { useAuth, isAdmin } from "./lib/auth";
 import { Spinner } from "./components/ui";
-import Landing from "./pages/Landing";
 import Pricing from "./pages/Pricing";
 import { Login, Register, ResetPassword, RecoveryGate } from "./pages/Auth";
 import { Terms, Privacy } from "./pages/Legal";
 import StudioShell from "./components/StudioShell";
 
+const Landing = lazy(() => import("./pages/Landing"));
 const BuildEntry = lazy(() => import("./pages/BuildEntry"));
 const Workspace = lazy(() => import("./pages/studio/Workspace"));
 const Domains = lazy(() => import("./pages/studio/Domains"));

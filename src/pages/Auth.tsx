@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Link, useNavigate, useSearchParams, Navigate } from "react-router";
+import { Link, useLocation, useNavigate, useSearchParams, Navigate } from "react-router";
 import { Eye, EyeOff } from "lucide-react";
 import { login, signup, requestPasswordRecovery, updateUser, oauthLogin, AuthError, MissingIdentityError } from "@netlify/identity";
 import { Button, Input, Label, Notice, Modal } from "../components/ui";
@@ -82,7 +82,7 @@ export function Login() {
   const nav = useNavigate();
   const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false); const [err, setErr] = useState<string | null>(null);
-  const [forgot, setForgot] = useState(false); const [sent, setSent] = useState(false);
+  const [forgot, setForgot] = useState(params.get("recover") === "1"); const [sent, setSent] = useState(false);
   const next = authNext(params.get("next"));
   if (ready && signedIn) return <Navigate to={next} replace />;
   const submit = async (e: FormEvent) => {
@@ -162,11 +162,17 @@ function NewPasswordForm({ onDone }: { onDone: () => void }) {
 
 export function ResetPassword() {
   const nav = useNavigate();
-  return <AuthFrame title="Choose a new password" sub="You're signed in from your reset link."><NewPasswordForm onDone={() => nav("/build")} /></AuthFrame>;
+  const {ready, signedIn, recovery, clearRecovery} = useAuth();
+  if (!ready) return <AuthFrame title="Checking your reset link" sub="Please wait…"><span role="status">Verifying session…</span></AuthFrame>;
+  if (!signedIn || !recovery) return <AuthFrame title="Reset link unavailable" sub="Open the latest reset link from your email.">
+    <Link className="k-auth-main" to={signedIn ? "/build" : "/login?recover=1"}>{signedIn ? "Return to builder" : "Request another link"}</Link>
+  </AuthFrame>;
+  return <AuthFrame title="Choose a new password" sub="Use at least 8 characters."><NewPasswordForm onDone={() => { clearRecovery(); nav("/build",{replace:true}); }} /></AuthFrame>;
 }
 export function RecoveryGate({ children }: { children: ReactNode }) {
   const { recovery, clearRecovery, ready, signedIn, callbackType, me } = useAuth();
   const nav = useNavigate();
+  const location = useLocation();
   const continued = useRef(false);
   useEffect(() => {
     if (continued.current || !ready || !signedIn) return;
@@ -191,6 +197,6 @@ export function RecoveryGate({ children }: { children: ReactNode }) {
     }
   }, [ready, signedIn, callbackType, nav, me?.user.id]);
   return <>{children}
-    <Modal open={recovery} onClose={clearRecovery} title="Set a new password"><NewPasswordForm onDone={clearRecovery} /></Modal>
+    <Modal open={ready && signedIn && recovery && !/^\/reset-password\/?$/i.test(location.pathname)} onClose={clearRecovery} title="Set a new password"><NewPasswordForm onDone={clearRecovery} /></Modal>
   </>;
 }

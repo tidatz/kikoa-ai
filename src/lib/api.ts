@@ -24,7 +24,7 @@ async function raw(path: string, init: RequestInit = {}, retry = true): Promise<
 const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
 
 export const api = {
-  get: <T = any>(p: string) => raw(p) as Promise<T>,
+  get: <T = any>(p: string, signal?: AbortSignal) => raw(p, { signal }) as Promise<T>,
   post: <T = any>(p: string, body?: unknown, opts: { idempotent?: boolean | string } = {}) =>
     raw(p, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body), headers: opts.idempotent ? { "idempotency-key": typeof opts.idempotent === "string" ? opts.idempotent : newKey() } : {} }) as Promise<T>,
   put: <T = any>(p: string, body: unknown) => raw(p, { method: "PUT", body: JSON.stringify(body) }) as Promise<T>,

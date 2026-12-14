@@ -11,5 +11,7 @@ export const ENTRY_TEMPLATES = [
     idea: "Nijengee mfumo wa automation wenye trigger na hatua zinazoweza kupangwa, hali ya kila workflow, ratiba na kumbukumbu za utekelezaji." },
   { id: "payline", name: "Payline", kind: "Payment gateway UI", category: "Apps", type: "dashboard",
     idea: "Nijengee mfumo wa malipo wenye checkout, taarifa za miamala, risiti na dashboard. Malipo ya kweli yaunganishwe kupitia mtoa huduma aliyeidhinishwa baada ya kuweka mipangilio salama." },
+  { id: "baraza", name: "Baraza", kind: "Community feed & private chat · Supabase", category: "Apps", type: "dashboard",
+    idea: "Mtandao wa kijamii wenye akaunti, machapisho kwa wanachama na uwezo wa kutumiana ujumbe binafsi." },
 ] as const;
 export type EntryTemplate = typeof ENTRY_TEMPLATES[number];
