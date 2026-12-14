@@ -36,7 +36,7 @@ function resolveRef(from: string, ref: string) {
 /**
  * Deterministic quality checks — no AI tokens are spent. Generated code is parsed, never executed.
  */
-export function runStaticChecks(files: Record<string, string>, opts: { profile: string; requiredPages?: { name: string; path?: string }[] }): Check[] {
+export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[] }): Check[] {
   const checks: Check[] = [];
   const paths = Object.keys(files);
   const html = paths.filter((p) => p.endsWith(".html"));
@@ -117,9 +117,22 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     const migrations = paths.filter((p) => p.startsWith("supabase/migrations/") && p.endsWith(".sql"));
     const sqlAll = migrations.map((p) => files[p]).join("\n");
     const tables = [...sqlAll.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)].map((m) => m[1]);
-    const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
-    const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[\\s\\S]*?\\son\\s+(?:public\\.)?"?${t}"?`, "i").test(sqlAll));
+    const noRls = tables.filter((t) => !new RegExp(`alter\\s+table\\s+(?:public\\.)?"?${t}\\b"?\\s+enable\\s+row\\s+level\\s+security`, "i").test(sqlAll));
+    const noPolicy = tables.filter((t) => !new RegExp(`create\\s+policy[^;]*?\\son\\s+(?:public\\.)?"?${t}\\b"?`, "i").test(sqlAll));
     const issues = [...noRls.map((t) => `${t}: RLS not enabled`), ...noPolicy.map((t) => `${t}: no access policy`)];
+    if (opts.social?.length) {
+      const client = paths.filter(p => /\.(?:m?js|html)$/i.test(p) && p !== RESERVED_CONFIG);
+      const source = client.map(p => files[p]).join("\n");
+      const missing: string[] = [];
+      if (!tables.length) missing.push("Create application tables in supabase/migrations/ with RLS and access policies.");
+      if (!/\.auth\s*\.|\/auth\/v1\//.test(source)) missing.push("Connect the app to Supabase Auth.");
+      if (!/\.\s*(?:insert|upsert|rpc)\s*\(|\/rest\/v1\//.test(source)) missing.push("Persist user content through a database write.");
+      if (opts.social.includes("chat") && !/\.subscribe\s*\(|new\s+WebSocket\s*\(|setInterval\s*\(|new\s+EventSource\s*\(/.test(source)) missing.push("Connect incoming messages to a live subscription or polling.");
+      if (opts.social.includes("media") && !/\.upload(?:ToSignedUrl)?\s*\(|\/storage\/v1\//.test(source)) missing.push("Connect media uploads to storage.");
+      checks.push({ id: "social_backend", name: "Social backend integration signals", critical: true,
+        status: missing.length ? "failed" : "passed", files: [...migrations, ...client],
+        detail: missing.join("\n") || "Static signals present. Verify with separate users before publishing." });
+    }
     checks.push({ id: "sql_rls", name: "SQL contains RLS declarations and access policies", critical: true,
       status: !migrations.length ? "failed" : issues.length ? "failed" : "passed",
       detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });

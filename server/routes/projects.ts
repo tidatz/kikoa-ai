@@ -1,3 +1,4 @@
+import { socialFeatures } from "../engine/social.ts";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -471,7 +472,7 @@ projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), as
     const { project } = await projectFor(tx, u.id, c.req.param("id"));
     const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
     const files = await filesMap(tx, project.id);
-    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages: ((spec?.requirements as any)?.pages ?? []) });
+    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []) });
     const s = summarize(checks);
     const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();
     return row;
