@@ -1,6 +1,6 @@
 // Standalone Node 24 integration test. Install @electric-sql/pglite@0.6.3 in an isolated test workspace.
 import { PGlite } from "@electric-sql/pglite";
-import { barazaMigration } from "../../server/engine/baraza.ts";
+import { barazaMigration, realtimeMigration } from "../../server/engine/baraza.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -18,8 +18,13 @@ test("Baraza enforces audience, sender identity, restricted writes and account d
         $$ select current_setting('test.uid')::uuid $$;
       grant usage on schema auth to authenticated;
       ${barazaMigration}
+      ${realtimeMigration}
+      create publication supabase_realtime;
+      ${realtimeMigration}
+      ${realtimeMigration}
       set role authenticated;
     `);
+    assert.equal((await db.query("select tablename from pg_publication_tables where pubname='supabase_realtime'")).rows[0].tablename,"baraza_entries");
     const login = id=>db.query("select set_config('test.uid',$1,false)",[id]);
     const send = (from,to,text)=>db.query("insert into baraza_entries(sender,recipient,body) values($1,$2,$3)",[from,to,text]);
     const read = async()=> (await db.query("select body from baraza_entries order by body")).rows.map(x=>x.body);

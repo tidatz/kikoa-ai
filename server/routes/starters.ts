@@ -36,7 +36,7 @@ starterRoutes.post("/starters/:id/copy", rateLimit("starter-copy", 8, 60_000), a
    const [project]=await tx.insert(projects).values({id,ownerId:u.id,name:template.name,slug:`${slugify(template.name)}-${randomToken(3)}`,
      description:template.idea,techProfile,projectType:template.type,status:"ready_for_review"}).returning({id:projects.id});
    const [chat]=await tx.insert(conversations).values({projectId:id}).returning();
-   await tx.insert(messages).values({conversationId:chat.id,projectId:id,role:"assistant",content:social?"Baraza copied. Connect your Supabase development database and apply 0001_baraza.sql before signing in. Share user IDs privately to start a conversation.":`${template.name} is copied into this project. Open Preview to see the same layout, then describe what you want to change.`});
+   await tx.insert(messages).values({conversationId:chat.id,projectId:id,role:"assistant",content:social?"Baraza copied. Connect your Supabase development database and apply both migrations before signing in. Messages refresh periodically if Realtime is unavailable. Share user IDs privately to start a conversation.":`${template.name} is copied into this project. Open Preview to see the same layout, then describe what you want to change.`});
    await tx.insert(projectSpecs).values({projectId:id,version:1,brief:{idea:template.idea,entryTemplate:template.id},requirements:{...(social?{auth:{required:true},data:{persistenceRequired:true}}:{}),pages:[{name:"Home",path:"index.html"}]},architecture:{techProfile}});
    if (social) {
      for (const [path, content] of Object.entries(barazaFiles())) await writeFile(tx,id,path,content);

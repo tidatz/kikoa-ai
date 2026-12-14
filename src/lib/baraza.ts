@@ -79,10 +79,40 @@ function mode(value){
   if(direct&&demo)$("peer").value=sample;
   void refresh();
 }
+// Reload through the scoped query. Never render a channel payload directly.
+let channel=null,live=false,timer,dirty=false;
+function requestUpdate(){
+  dirty=true;
+  clearTimeout(timer);
+  timer=setTimeout(()=>{
+    if(!uid||document.hidden)return;
+    if(loading||busy){requestUpdate();return}
+    dirty=false;
+    void refresh();
+  },250);
+}
+function subscribe(){
+  const previous=channel;
+  channel=null;live=false;dirty=false;clearTimeout(timer);
+  if(previous)void db.removeChannel(previous).catch(()=>{});
+  if(!uid||!db)return;
+  try {
+    const current=db.channel("baraza-"+uid);
+    channel=current;
+    current.on("postgres_changes",{event:"INSERT",schema:"public",table:"baraza_entries"},()=>{
+      if(channel===current)requestUpdate();
+    }).subscribe(status=>{
+      if(channel!==current)return;
+      live=status==="SUBSCRIBED";
+      if(live)requestUpdate();
+    });
+  }catch{live=false}
+}
 function session(id){
   uid=id||"";$("room").hidden=!uid;$("auth").hidden=!!uid||demo||!db;$("out").hidden=!uid||demo;
   $("identity").textContent=uid?"Kitambulisho changu · "+uid:"";
   box.value="";$("peer").value="";$("auth").reset();mode(false);
+  if(!demo)setTimeout(subscribe,0);
 }
 $("feed").onclick=()=>mode(false);$("dm").onclick=()=>mode(true);
 $("peer").oninput=()=>{reset();void refresh()};
@@ -121,6 +151,12 @@ if(demo)session("00000000-0000-4000-8000-000000000001");
 else if(!db)note("Unganisha Supabase katika Databases na weka migration ya Baraza.");
 else{
   db.auth.onAuthStateChange((event,s)=>{if(event==="INITIAL_SESSION"||(s?.user.id||"")!==uid)session(s?.user.id)});
-  setInterval(()=>{if(uid&&!document.hidden&&!busy&&!loading)void refresh()},5000);
+  document.addEventListener("visibilitychange",()=>{if(uid&&!document.hidden)requestUpdate()});
+  window.addEventListener("online",()=>{if(uid)requestUpdate()});
+  let ticks=0;
+  setInterval(()=>{
+    ticks++;
+    if(uid&&!document.hidden&&!busy&&!loading&&(!live||dirty||ticks%6===0))void refresh();
+  },5000);
 }`;
 }

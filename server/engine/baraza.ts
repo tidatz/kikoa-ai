@@ -20,6 +20,19 @@ create index baraza_feed on public.baraza_entries (created_at desc, id desc) whe
 create index baraza_dm on public.baraza_entries (sender, recipient, created_at desc, id desc);
 `;
 
+// Keep this separate so existing projects can opt in without altering migration 0001.
+export const realtimeMigration = `
+do $$
+begin
+  if exists(select 1 from pg_publication where pubname='supabase_realtime' and not puballtables)
+    and not exists(select 1 from pg_publication_tables where pubname='supabase_realtime' and schemaname='public' and tablename='baraza_entries')
+    and pg_has_role(current_user,(select pubowner from pg_publication where pubname='supabase_realtime'),'USAGE')
+  then
+    alter publication supabase_realtime add table public.baraza_entries;
+  end if;
+end $$;
+`;
+
 export function barazaFiles(): Record<string,string> {
-  return { "index.html": barazaPage(), "baraza.js": barazaClient(), "supabase/migrations/0001_baraza.sql": barazaMigration };
+  return { "index.html": barazaPage(), "baraza.js": barazaClient(), "supabase/migrations/0001_baraza.sql": barazaMigration, "supabase/migrations/0002_realtime.sql": realtimeMigration };
 }

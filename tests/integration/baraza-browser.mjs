@@ -7,7 +7,7 @@ import { build } from "esbuild";
 import { PGlite } from "@electric-sql/pglite";
 import { barazaFiles, barazaMigration } from "../../server/engine/baraza.ts";
 
-// Real browser, client SDK and PostgreSQL policies. Only the Auth and PostgREST HTTP boundaries are simulated.
+// Real browser, client SDK and PostgreSQL policies. Auth, Realtime and PostgREST transports are simulated.
 test("two members exchange messages and a third sees the community feed only", {timeout:60000}, async () => {
   const db=new PGlite();
   const ids=[1,2,3].map(n=>"00000000-0000-4000-8000-00000000000"+n);
@@ -26,10 +26,24 @@ test("two members exchange messages and a third sees the community feed only", {
     `);
     for(const id of ids)await db.query("insert into auth.users values($1)",[id]);
     const files={...barazaFiles(),"kikoa.config.js":'export const SUPABASE_URL="https://db.test",SUPABASE_ANON_KEY="local-test";'};
-    const errors=[];
+    const errors=[],listeners=new Map();
     async function open(id,width) {
       const page=await browser.newPage({viewport:{width,height:760}});
       page.setDefaultTimeout(12000);
+      await page.routeWebSocket("**/*",ws=>{
+        // Member three exercises polling when the channel is unavailable.
+        if(id===ids[2])return ws.close();
+        ws.onMessage(message=>{
+          const frame=JSON.parse(String(message));
+          if(frame[3]!=="phx_join")return;
+          const [join,ref,topic,,payload]=frame;
+          const changes=payload.config.postgres_changes.map(x=>({...x,id:1}));
+          ws.send(JSON.stringify([join,ref,topic,"phx_reply",{status:"ok",response:{postgres_changes:changes}}]));
+          listeners.set(id,()=>ws.send(JSON.stringify([join,null,topic,"postgres_changes",{
+            ids:[1],data:{schema:"public",table:"baraza_entries",type:"INSERT",columns:[],record:{body:"channel data must not render"},old_record:{}}
+          }])));
+        });
+      });
       page.on("pageerror",e=>errors.push(e.message));
       await page.route("**/*",async route=>{
         const req=route.request(),url=new URL(req.url()),path=url.pathname.slice(1);
@@ -52,6 +66,7 @@ test("two members exchange messages and a third sees the community feed only", {
           const peer=or?.match(/recipient\.eq\.([\da-f-]{36})/)?.[1];
           return (await tx.query("select * from baraza_entries where "+(or?"((sender=$1 and recipient=$2) or (sender=$2 and recipient=$1))":"recipient is null")+" order by created_at desc",or?[id,peer]:[])).rows;
         });
+        if(rows===null)for(const notify of listeners.values())notify();
         return rows?route.fulfill({headers,json:rows}):route.fulfill({headers,status:201,body:""});
       });
       await page.goto("https://app.test/index.html");
@@ -73,10 +88,11 @@ test("two members exchange messages and a third sees the community feed only", {
       await page.click("#dm");
       await page.fill("#peer",peer);
     }
+    assert.equal(listeners.size,2);
     await send(a,"Siri yetu");
-    await b.getByText("Siri yetu",{exact:true}).waitFor();
+    await b.getByText("Siri yetu",{exact:true}).waitFor({timeout:3500});
     await send(b,"Nimepata");
-    await a.getByText("Nimepata",{exact:true}).waitFor();
+    await a.getByText("Nimepata",{exact:true}).waitFor({timeout:3500});
     assert.equal(await c.locator("#list").innerText(),"Hakuna ujumbe bado.");
     await b.click("#feed");
     await b.getByText("Habari jamii",{exact:true}).waitFor();
