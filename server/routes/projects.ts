@@ -1,3 +1,4 @@
+import { currentEntryQuote, fitsEntryQuote, type EntryPricing } from "../../src/lib/entry-quote.ts";
 import { modes, resolveMode } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
 import { createHash } from "node:crypto";
@@ -12,7 +13,7 @@ import {
   deployments, databases, domains, coinAccounts,
 } from "../../db/schema.ts";
 import { asSystem, asUser } from "../db.ts";
-import { body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
+import { AppError, body, ok, bad, conflict, forbidden, notFound, payment } from "../http.ts";
 import { userOf, type AuthUser } from "../auth.ts";
 import { projectFor, projectVisibleTo, slugify } from "../access.ts";
 import { enqueueJob, triggerWorker } from "../jobs.ts";
@@ -138,8 +139,19 @@ const NewProject = z.object({
   entryId: z.string().uuid().optional(),
   entryTemplate: z.enum(["soko","flowdesk","zuri","stockroom","relay","payline","baraza"]).optional(),
   entryMaxCoins: z.number().int().nonnegative().max(100000).optional(),
+  entryPlanMaxCoins: z.number().int().nonnegative().max(100000).optional(),
   references: ReferenceInput,
 });
+
+function checkEntryQuote(pricing: EntryPricing, planCap: unknown, buildCap: unknown) {
+  if (typeof planCap === "number" && typeof buildCap === "number") throw bad("Choose one entry quote.");
+  if (typeof planCap !== "number" && typeof buildCap !== "number") return;
+  const planOnly = typeof planCap === "number";
+  const approved = planOnly ? planCap : buildCap;
+  const current = currentEntryQuote(pricing, planOnly);
+  if (!fitsEntryQuote(approved, current)) throw new AppError(409, "entry_quote_changed",
+    "AI Coin prices changed. Review the current quote before sending again.", { approved, current });
+}
 
 projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (c) => {
   const u = userOf(c);
@@ -160,6 +172,7 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     if (prior) return ok(c, prior);
   }
   const pricing = await getSetting("ai.pricing");
+  if (entryProjectId) checkEntryQuote(pricing, input.entryPlanMaxCoins, input.entryMaxCoins);
   const attachments = await resolveReferences(u.id, input.references);
   const { project, spec } = await asUser(u.id, async (tx) => {
     if (entryProjectId) {
@@ -168,8 +181,8 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
       if (existing) {
         const [saved] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, existing.id), eq(projectSpecs.version, 1)));
         if (!saved) throw conflict("The initial project specification is unavailable.");
-        const approved = (saved.brief as any)?.entryMaxCoins;
-        if (typeof approved === "number" && approved < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Review the current price before starting a new draft.");
+        const savedQuote = saved.brief as { entryPlanMaxCoins?: number; entryMaxCoins?: number } | null;
+        checkEntryQuote(pricing, savedQuote?.entryPlanMaxCoins, savedQuote?.entryMaxCoins);
         return { project: existing, spec: saved };
       }
     }
@@ -178,7 +191,6 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     const count = Number((r.rows ?? r)[0].n);
     if (ent.plan.maxProjects != null && count >= ent.plan.maxProjects) throw payment(`Your ${ent.plan.name} package allows ${ent.plan.maxProjects} projects. Upgrade or remove a project.`);
     if (input.orgId && !hasFeature(ent, "teams")) throw forbidden("Team workspaces are part of the Business package.");
-    if (entryProjectId && input.entryMaxCoins !== undefined && input.entryMaxCoins < pricing.plan + pricing.build) throw conflict("AI Coin prices changed. Reload this page to see the current price.");
     // A first prompt can include both planning and building. Check affordability
     // before allocating a project slot. The reservation still locks the balance.
     if (entryProjectId) {
@@ -194,7 +206,7 @@ projectRoutes.post("/projects", rateLimit("create-project", 10, 60_000), async (
     }).returning();
     const [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
     await tx.insert(messages).values({ conversationId: conv.id, projectId: project.id, role: "user", content: input.idea });
-    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null, entryTemplate: input.entryTemplate ?? null, entryMaxCoins: input.entryMaxCoins ?? null, references: attachments.references, attachmentKeys: attachments.mediaKeys, imageCount: attachments.images.length, documentCount: attachments.documents.length } }).returning();
+    const [spec] = await tx.insert(projectSpecs).values({ projectId: project.id, version: 1, brief: { idea: input.idea, projectType: input.projectType ?? null, entryTemplate: input.entryTemplate ?? null, entryMaxCoins: input.entryMaxCoins ?? null, entryPlanMaxCoins: input.entryPlanMaxCoins ?? null, references: attachments.references, attachmentKeys: attachments.mediaKeys, imageCount: attachments.images.length, documentCount: attachments.documents.length } }).returning();
     return { project, spec };
   });
   if (entryProjectId) {

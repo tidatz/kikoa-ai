@@ -7,6 +7,7 @@ import { useAuth } from "../lib/auth";
 import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import { api, ApiError } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
+import { currentEntryQuote, fitsEntryQuote, type EntryPricing } from "../lib/entry-quote";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
 import { starterSource } from "../lib/starter-source";
 import EntryRecent from "../components/EntryRecent";
@@ -79,7 +80,7 @@ function BuildScreen() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [planPrice,setPlanPrice] = useState<number|null>(null);
-  const [planOnly,setPlanOnly] = useState(false);
+  const [planOnly,setPlanOnly] = useState(() => draft.mode === "plan" || (draft.pending && draft.maxCoins === undefined));
   const [price, setPrice] = useState<number | null>(null);
   const [pricingError,setPricingError] = useState(false);
   const [reloadPrice,setReloadPrice] = useState(0);
@@ -148,7 +149,22 @@ function BuildScreen() {
     if (submitting.current) return;
     submitting.current = true; setBusy(true); setStatus(""); setFunding(null);
     const t = ENTRY_TEMPLATES.find(item => item.id === d.template);
+    const mode = d.mode ?? (d.maxCoins === undefined ? "plan" : "build");
+    const approved = mode === "plan" ? d.planMaxCoins : d.maxCoins;
+    const pause = (current: number) => {
+      const paused = { ...d, mode, pending: false };
+      setDraft(paused); saveEntry(paused);
+      setStatus(sw
+        ? (approved === undefined ? `Bei ya sasa ni AI Coins ${current}. Thibitisha kwa kutuma tena.` : `Bei imebadilika kutoka AI Coins ${approved} hadi ${current}. Thibitisha kwa kutuma tena.`)
+        : (approved === undefined ? `The current quote is ${current} AI Coins. Send again to confirm.` : `The quote changed from ${approved} to ${current} AI Coins. Send again to confirm.`));
+    };
     try {
+      const latest = await api.get<EntryPricing>("/public/entry-pricing", AbortSignal.timeout(12000));
+      if (![latest.plan, latest.build, latest.plan + latest.build].every(v => Number.isSafeInteger(v) && v >= 0))
+        throw Error("Could not verify the current AI Coin quote. Your draft is saved.");
+      setPlanPrice(latest.plan); setPrice(latest.plan + latest.build); setPricingError(false);
+      const current = currentEntryQuote(latest, mode === "plan");
+      if (!fitsEntryQuote(approved, current)) { pause(current); return; }
       if (d.attachmentCount && d.attachmentCount !== selectedFiles.length) throw new Error("Your saved files could not be restored. Replace them, or remove missing attachments to send the prompt.");
       let upload = stagedUploads.current;
       if (!upload || upload.id !== d.id) {
@@ -159,16 +175,23 @@ function BuildScreen() {
       }
       const name = t?.name ?? d.idea.trim().split(/\s+/).slice(0, 6).join(" ").slice(0, 70);
       const r = await api.post<{ project: { id: string } }>("/projects", {
-        name, idea: d.idea.trim(), projectType: t?.type, entryTemplate: t?.id, entryId: d.id, entryMaxCoins: d.maxCoins, references: upload.references,
+        name, idea: d.idea.trim(), projectType: t?.type, entryTemplate: t?.id, entryId: d.id, entryMaxCoins: d.maxCoins, entryPlanMaxCoins: d.planMaxCoins, references: upload.references,
       }, { idempotent: d.id });
       clearEntry(d.id);
       if (d.attachmentDraftId) void saveEntryFiles(d.attachmentDraftId, []).catch(() => {});
       nav(`/app/projects/${r.project.id}`, { replace: true });
     } catch (e) {
+      if (e instanceof ApiError && e.code === "entry_quote_changed" && Number.isSafeInteger(e.details?.current)) {
+        if (mode === "plan") setPlanPrice(e.details.current);
+        else setPrice(e.details.current);
+        pause(e.details.current);
+        setReloadPrice(n => n+1);
+        return;
+      }
       if (e instanceof ApiError && e.status===402) setFunding(e.details?.reason==="balance"?"balance":"plan");
       setStatus(e instanceof Error ? e.message : "Could not open the project. Your idea is saved, so you can try again.");
     } finally { submitting.current = false; setBusy(false); }
-  }, [nav]);
+  }, [nav, sw]);
   useEffect(() => {
     if (!ready || !signedIn || !me || params.get("resume") !== "1" || resumed.current || (draft.attachmentCount && files.length !== draft.attachmentCount)) return;
     resumed.current = true;
@@ -185,8 +208,10 @@ function BuildScreen() {
     if (signedIn && !me) { setStatus("Your sign-in is still loading. Try again shortly."); return; }
     if (missingFiles || (!signedIn && files.length && !storageOK)) { setStatus("Resolve the attachment notice before sending."); return; }
     if (draft.idea.trim().length < 20) { setStatus(sw ? "Eleza wazo lako kwa angalau herufi 20." : "Describe your idea in at least 20 characters."); input.current?.focus(); return; }
-    if (price === null) { setStatus("Couldn’t load the AI Coin price. Refresh before sending. Your draft is saved."); return; }
-    const d = { ...draft, ownerId: me?.user.id, pending: true, idea: draft.idea.trim(), maxCoins: planOnly ? undefined : price,
+    const quote = planOnly ? planPrice : price;
+    if (quote === null || pricingError) { setStatus("Couldn’t load the AI Coin price. Refresh before sending. Your draft is saved."); return; }
+    const d = { ...draft, ownerId: me?.user.id, pending: true, idea: draft.idea.trim(), mode: planOnly ? "plan" as const : "build" as const,
+      maxCoins: planOnly ? undefined : quote, planMaxCoins: planOnly ? quote : undefined,
       attachmentDraftId: files.length ? fileKey.current : undefined, attachmentCount: files.length };
     const persisted = store(d);
     if (signedIn) void start(d, files);
