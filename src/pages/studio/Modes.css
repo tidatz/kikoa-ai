@@ -1,0 +1,6 @@
+.workspace-composer .kmodes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-radius:14px;background:#09122c;padding:3px;gap:3px}
+.kmodes button{text-transform:capitalize;cursor:pointer;color:#c7d3f3;font:550 13px system-ui;min-height:36px;border-radius:11px}
+.kmodes button[aria-pressed=true]{background:#5145ce;color:white}
+.kmodes button:focus-visible{outline:2px solid #9bf1ff}
+.workspace-composer .kmode-action,.k-job-error{font:400 12px/1.4 system-ui;color:#c9d5ff;padding:6px 5px}
+.k-job-error{color:#ffd2ac;max-height:72px;overflow:auto;overflow-wrap:anywhere}

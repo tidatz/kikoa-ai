@@ -42,7 +42,7 @@ export async function runJob(jobId: string) {
   } catch (e) {
     const msg = (e as Error).message || "Unexpected error";
     console.error("job failed", job.id, job.kind, msg);
-    if (job.projectId && ["plan", "build", "modify"].includes(job.kind)) {
+    if (job.projectId && ["plan", "build"].includes(job.kind)) {
       await asSystem((tx) => tx.update(projects).set({ status: "failed", statusDetail: msg.slice(0, 300) }).where(eq(projects.id, job.projectId!)));
     }
     await finishJob(job, { ok: false, error: msg });
@@ -57,6 +57,11 @@ async function advanceEntryBuild(job: JobRow, specId: string) {
   const [spec] = await asUser(job.userId, (tx) => tx.select().from(projectSpecs).where(and(eq(projectSpecs.id, specId), eq(projectSpecs.projectId, projectId))));
   const max = (spec?.brief as { entryMaxCoins?: number } | undefined)?.entryMaxCoins;
   if (typeof max !== "number") return;
+  const questions = (spec?.requirements as {clarifications?:unknown[]} | undefined)?.clarifications;
+  if (questions?.length) {
+    await addEvent(job.id, "review", "Review open questions before starting the build.");
+    return;
+  }
   const pricing = await getSetting("ai.pricing");
   try {
     if (planPrice + pricing.build > max) throw new Error("AI Coin prices changed.");

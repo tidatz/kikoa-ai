@@ -1,3 +1,5 @@
+import "./Modes.css";
+import { modes, resolveMode, type Mode } from "../../lib/message-mode";
 import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
@@ -147,7 +149,7 @@ function WorkspaceView({ id }: { id?: string }) {
   const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
   const job = useJobStream(activeJobId, onDone);
   const waitingForFirstBuild = data?.project.status === "plan_ready" && !activeJobId &&
-    typeof data?.spec?.brief?.entryMaxCoins === "number";
+    typeof data?.spec?.brief?.entryMaxCoins === "number" && !data?.spec?.requirements?.clarifications?.length;
   useEffect(() => {
     if (!waitingForFirstBuild) return;
     const timer = setInterval(() => { reload(); reloadMsgs(); }, 2000);
@@ -312,6 +314,9 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const requestKey = useRef<{body: string; key: string} | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
+  const [mode,setMode] = useState<Mode>("auto");
+  const action = resolveMode(text, mode);
+  const sw = /\b(je|nini|hii|jinsi|naomba|nataka|kwa|unaweza|usibadilishe|badilisha|ongeza|rekebisha|nipe|eleza|nieleze|tengeneza|weka|panga|andaa)\b/i.test(text);
   const titleId = "workspace-chat-message";
   useEffect(() => {
     if (stickBottom.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
@@ -341,7 +346,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
     e.preventDefault();
     const content = text.trim();
     if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
-    const payload = { content, references: attachments.map(({ key }) => ({ key })) };
+    const payload = { content, mode, references: attachments.map(({ key }) => ({ key })) };
     const body = JSON.stringify(payload);
     if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
     submitLock.current = true;
@@ -350,6 +355,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
     try {
       await api.post(`/projects/${project.id}/messages`, payload, { idempotent: requestKey.current.key });
       requestKey.current = null;
+      setMode("auto");
       setText("");
       setAttachments([]);
       setUploadError("");
@@ -390,24 +396,33 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
         )}
         {!busy && project.status === "failed" && !spec?.architecture && canWrite && <RePlan project={project} spec={spec} pricing={pricing} onChanged={onChanged} toast={toast} />}
       </div>
+      {!busy && lastJob?.status==="failed" && lastJob.kind==="modify" &&
+        <p role="alert" className="k-job-error">{/token limit/i.test(lastJob.error??"") ? "AI reached its output limit. Send a smaller request for one feature at a time." : lastJob.error || "Request failed. Check the activity log."}</p>}
       {hasFiles && canWrite && (
         <form onSubmit={send} className="workspace-composer">
-          <label className="workspace-compose-label" htmlFor={titleId}>Message Kikoa</label>
+          <label className="sr-only" htmlFor={titleId}>Message Kikoa</label>
+          <div className="kmodes" role="group" aria-label="Message mode">
+            {modes.map(m=><button key={m} type="button" aria-pressed={mode===m} disabled={busy||sending} onClick={()=>setMode(m)}>{m}</button>)}
+          </div>
+          <p className="kmode-action" role="status">{!text.trim() && mode==="auto" ? "Auto chooses Ask, Plan or Edit as you type." :
+            action==="edit" ? (sw ? "Edit · Itabadilisha mafaili" : "Edit · Changes project files") :
+            action==="plan" ? (sw ? "Plan · Mpango pekee" : "Plan · Proposal only") :
+            (sw ? "Ask · Jibu bila kubadili mafaili" : "Ask · Read only")}</p>
           {attachments.length > 0 && <ul className="workspace-attachments" aria-label="Attached references">
             {attachments.map(ref=><li key={ref.key}><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden="true" size={15} /></button></li>)}
           </ul>}
           {uploadError && <div className="workspace-upload-error" role="alert"><Notice tone="bad">{uploadError}</Notice></div>}
           <div className="workspace-compose-box">
             <textarea id={titleId} rows={2} aria-describedby="workspace-compose-meta"
-              placeholder={busy ? "Wait for the current task to finish…" : "Describe what to change…"} value={text} disabled={busy || sending}
+              placeholder={busy ? "Wait for the current task to finish…" : mode==="plan" ? "What should we plan?" : mode==="edit" ? "Describe what to change…" : "Ask a question or describe a change…"} value={text} disabled={busy || sending}
               onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey)) void send(e); }} maxLength={BUILDER_PROMPT_LIMIT} />
             <div className="workspace-compose-actions">
               <AttachmentPicker className="workspace-attach-button" onSelect={upload}
                 disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT} />
               <p className="workspace-compose-meta" id="workspace-compose-meta">
-                <span>{pricing?.modify ?? 1} AI Coin per change</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
+                <span>{pricing?.modify ?? 1} AI Coin per message</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
               </p>
-              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label="Send change request">
+              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label={`Send ${action} request`}>
                 {sending ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Send size={19} aria-hidden="true" />}
               </button>
             </div>
