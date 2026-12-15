@@ -1,3 +1,5 @@
+import {workflows,workflowId} from "../../src/lib/workflows.ts";
+import {recordsBlueprint} from "../engine/templates/records.ts";
 import { Hono } from "hono";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -18,7 +20,9 @@ export function createStarterRoutes(transaction: typeof asUser = asUser) {
 const routes = new Hono<{ Variables: { user: AuthUser } }>();
 routes.post("/starters/:id/copy", rateLimit("starter-copy", 8, 60_000), async c => {
  const u=userOf(c);
- const template=ENTRY_TEMPLATES.find(t=>t.id===c.req.param("id"));
+ const entry=ENTRY_TEMPLATES.find(t=>t.id===c.req.param("id"));
+ const flow=workflows.find(w=>workflowId(w)===c.req.param("id"));
+ const template=entry??(flow?{id:workflowId(flow),name:flow[0],type:"dashboard",idea:"Track "+flow[0]+" records with "+flow.slice(1,6).join(", ")}:null);
  if (!template) throw notFound("Starter");
  const input=await body(c,z.object({ copyId:z.string().uuid() }));
  const id=createHash("sha256").update(JSON.stringify(["starter",u.id,template.id,input.copyId])).digest("hex")
@@ -31,12 +35,12 @@ routes.post("/starters/:id/copy", rateLimit("starter-copy", 8, 60_000), async c 
    const limit=ent.plan.maxProjects;
    const rows=await tx.execute(sql`select count(*)::int n from projects where owner_id=${u.id}`);
    if (limit!=null && Number((rows.rows??rows)[0].n)>=limit) throw payment(`Your package allows ${limit} projects. Remove a project or choose a larger package.`);
-   const starter = starterBlueprint(template, ent.features, u.email);
+   const starter = entry?starterBlueprint(entry,ent.features,u.email):recordsBlueprint(flow!,ent.features);
    const [project]=await tx.insert(projects).values({id,ownerId:u.id,name:template.name,slug:`${slugify(template.name)}-${randomToken(3)}`,
      description:template.idea,techProfile:starter.techProfile,settings:starter.settings,projectType:template.type,status:"ready_for_review"}).returning({id:projects.id});
    const [chat]=await tx.insert(conversations).values({projectId:id}).returning();
    await tx.insert(messages).values({conversationId:chat.id,projectId:id,role:"assistant",content:starter.message});
-   await tx.insert(projectSpecs).values({projectId:id,version:1,brief:{idea:template.idea,entryTemplate:template.id},requirements:starter.requirements,architecture:starter.architecture});
+   await tx.insert(projectSpecs).values({projectId:id,version:1,brief:{idea:template.idea,entryTemplate:entry?.id??"records"},requirements:starter.requirements,architecture:starter.architecture});
    for (const [path, content] of Object.entries(starter.files)) await writeFile(tx,id,path,content);
    await createCheckpoint(tx,id,`Starter: ${template.name}`);
    return {project,alreadyCopied:false};

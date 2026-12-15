@@ -64,3 +64,5 @@ export function component(w:Workflow,format:Format){
   return (format==="Next.js"?'"use client";\n':'')+'import React, {useState} from "react";\n'+(mobile?'import {ScrollView,View,Text,TextInput,Button} from "react-native";\n':'')+
     'export default function App(){'+logic+'\n  return ('+content+');\n}\n';
 }
+
+export const workflowId=(w:Workflow)=>"flow-"+w[0].toLowerCase().replaceAll(" ","-");

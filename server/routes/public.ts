@@ -94,7 +94,7 @@ publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
   const files = await asSystem((tx) => filesMap(tx, projectId));
   files[RESERVED_CONFIG] = browserDbModule((await checkedProjectDatabase(projectId, files, "development")).config);
   const prefix = `/preview/${projectId}/${token}/`;
-  return serve(files, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", frameAncestors: "'self'" });
+  return serve(files, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", observe:true, frameAncestors: "'self'" });
 });
 publicRoutes.get("/preview/:projectId/:token", (c) => c.redirect(`${new URL(c.req.url).pathname}/`, 301));
 

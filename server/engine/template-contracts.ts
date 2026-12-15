@@ -1,7 +1,7 @@
 import type { EntryTemplate } from "../../src/lib/entry-templates.ts";
 
-export type FullStackTemplateId = EntryTemplate["id"];
-export type TemplateBackend = "social" | "booking-requests" | "commerce" | "crm" | "inventory" | "workflow" | "payments";
+export type FullStackTemplateId = EntryTemplate["id"] | "records";
+export type TemplateBackend = "private-records" | "social" | "booking-requests" | "commerce" | "crm" | "inventory" | "workflow" | "payments";
 export type TemplateContract = {
   id: FullStackTemplateId;
   name: string;
@@ -28,6 +28,8 @@ const standard = (id: Exclude<FullStackTemplateId, "zuri">, name: string, backen
 
 /** Server-owned contracts. An AI edit cannot turn a copied business app into a frontend-only publish. */
 export const TEMPLATE_CONTRACTS: Readonly<Record<FullStackTemplateId, TemplateContract>> = Object.freeze({
+  records:{id:"records",name:"Record tracker",backend:"private-records",migrationPath:"supabase/migrations/0001_records.sql",
+    requiredFiles:["index.html","records.js","supabase/migrations/0001_records.sql"],rpcMarker:/\bkikoa_private_records\b/},
   baraza: {
     id:"baraza", name:"Baraza", backend:"social", migrationPath:"supabase/migrations/0001_baraza.sql",
     requiredFiles:["index.html","baraza.js","supabase/migrations/0001_baraza.sql","supabase/migrations/0002_realtime.sql"],

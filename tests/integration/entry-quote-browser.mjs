@@ -19,7 +19,8 @@ await server.listen();
 const u=server.resolvedUrls.local[0],origin=new URL(u).origin;
 const b=await chromium.launch({executablePath:await bin.executablePath(),args:bin.args});
 try{
- for(const changed of [true,false]){
+ for(const mode of ['higher-quote','same-quote','copy-precedence']){
+  const changed=mode!=='same-quote';
   let planPrice=1;
   const writes=[],errors=[];
   const c=await b.newContext({viewport:{width:390,height:844},locale:'en-US'});
@@ -32,14 +33,14 @@ try{
    if(rq.method()!=='GET')writes.push([path,rq.postDataJSON()]);
    if(path==='/api/public/entry-pricing')return r.fulfill({json:{ok:true,data:{plan:planPrice,build:3}}});
    if(path==='/api/me')return r.fulfill({json:{ok:true,data:{user:{id:'fixture',role:'user',emailVerified:true},balance:10,features:[],plan:{}}}});
+   if(path==='/api/starters/zuri/copy'&&rq.method()==='POST')return r.fulfill({json:{ok:true,data:{project:{id:'zuri-copy-only'}}}});
    if(path==='/api/projects'&&rq.method()==='POST')return r.fulfill({json:{ok:true,data:{project:{id:'fixture-project'}}}});
    return r.fulfill({json:{ok:true,data:[]}});
   });
   await p.goto(u+'build');
-  await p.getByRole('button',{name:/Zuri Stays/}).click();
-  await p.getByRole('button',{name:'Use this template'}).click();
-  const prompt=await p.locator('textarea').first().inputValue();
-  assert.match(prompt,/Zanzibar/);
+  const input=p.getByRole('textbox',{name:'Describe your website or app'});
+  const prompt='Build a private equipment catalogue with an order dashboard.';
+  await input.fill(prompt);
   if(changed){
    await p.locator('input[aria-label="Select files"]').setInputFiles({name:'synthetic.txt',mimeType:'text/plain',buffer:Buffer.from('synthetic requirement only')});
    await p.getByRole('button',{name:'Remove synthetic.txt'}).waitFor();
@@ -49,9 +50,34 @@ try{
   await p.getByLabel('Send first prompt').click();
   await p.getByText('Create an account to build your project.').waitFor();
   const draft=await p.evaluate(()=>JSON.parse(localStorage.getItem('kikoa.entry.v1')));
-  assert.equal(draft.idea,prompt);assert.equal(draft.template,'zuri');assert.equal(draft.planMaxCoins,1);
+  assert.equal(draft.idea,prompt);assert.ok(!draft.template);assert.equal(draft.planMaxCoins,1);
   assert.equal(draft.maxCoins,undefined);assert.deepEqual(writes,[]);
   if(changed)planPrice=2;
+  if(mode==='copy-precedence'){
+   await p.getByRole('button',{name:'Close',exact:true}).click();
+   await p.getByRole('button',{name:/Zuri Stays/}).click();
+   await p.getByRole('button',{name:'Use template',exact:true}).click();
+   await p.waitForURL('**/login?next=*');
+   const next=new URL(p.url()).searchParams.get('next');
+   const copyId=new URL(next,origin).searchParams.get('copy');
+   assert.ok(copyId);
+   assert.deepEqual(writes,[]);
+   await p.evaluate(()=>sessionStorage.setItem('synthetic-signed-in','1'));
+   await p.goto(origin+next+'&resume=1');
+   await p.waitForURL('**/app/projects/zuri-copy-only');
+   assert.deepEqual(writes,[['/api/starters/zuri/copy',{copyId}]]);
+   assert.deepEqual(await p.evaluate(()=>JSON.parse(localStorage.getItem('kikoa.entry.v1'))),draft);
+   await p.goto(origin+next);
+   await p.getByRole('alert').filter({hasText:'Select the template again'}).waitFor();
+   assert.equal(writes.length,1);
+   await p.goto(u+'build');
+   await input.waitFor();
+   assert.equal(await input.inputValue(),prompt);
+   assert.deepEqual(errors,[]);
+   await c.close();
+   console.log('PASS explicit Zuri copy: one copy, no uploads or AI plan, saved freeform prompt preserved');
+   continue;
+  }
   await p.evaluate(()=>sessionStorage.setItem('synthetic-signed-in','1'));
   await p.goto(u+'build?resume=1');
   if(changed){
@@ -66,13 +92,13 @@ try{
    assert.equal(writes.length,1);
    assert.equal(writes[0][0],'/api/projects');
    assert.deepEqual({idea:writes[0][1].idea,template:writes[0][1].entryTemplate,cap:writes[0][1].entryPlanMaxCoins,build:writes[0][1].entryMaxCoins},
-    {idea:prompt,template:'zuri',cap:1,build:undefined});
+    {idea:prompt,template:undefined,cap:1,build:undefined});
    assert.equal(await p.evaluate(()=>localStorage.getItem('kikoa.entry.v1')),null);
   }
   await p.goto(u+'build?resume=1');await p.getByText(/AI Coins/).first().waitFor();
   assert.equal(writes.length,changed?0:1);
   assert.deepEqual(errors,[]);
   await c.close();
-  console.log(changed?'PASS increased quote: zero uploads or project calls, even with saved attachment':'PASS unchanged quote: one exact Zuri plan request and no repeat on reload');
+  console.log(changed?'PASS increased quote: zero uploads or project calls, even with saved attachment':'PASS unchanged quote: one exact freeform plan request and no repeat on reload');
  }
 }finally{await b.close();await server.close();}

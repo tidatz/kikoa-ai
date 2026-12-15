@@ -159,3 +159,16 @@ test("cross-site requests and invalid starter inputs write nothing", async () =>
   assert.equal((await f.request(randomUUID(), "unknown")).status, 404);
   assert.equal(f.calls.filter(c => c === "insert").length, 0);
 });
+
+import {workflowId,workflows} from "../src/lib/workflows.ts";
+for(const flow of workflows)test(flow[0]+" copies privately without an AI build",async()=>{
+ const f=fixture(),id=randomUUID(),key=workflowId(flow);
+ assert.equal((await f.request(id,key)).status,201);
+ assert.equal((await f.request(id,key)).status,200);
+ assert.equal(f.records.get(projects)!.length,1);
+ assert.equal(f.records.get(projectVersions)![0].fileCount,3);
+ assert.equal(f.records.get(projects)![0].settings.starter.flow,key);
+ const free=fixture([]);
+ assert.equal((await free.request(randomUUID(),key)).status,201);
+ assert.equal(free.records.get(projectVersions)![0].fileCount,1);
+});

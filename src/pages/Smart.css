@@ -61,3 +61,5 @@
 @media(max-width:660px){.k-thumb iframe{width:500%;height:501%;transform:scale(.2)}}
 @media(max-width:390px){.k-thumb iframe{width:560%;height:561%;transform:scale(.179)}}
 .kv2[data-theme=dark] .k-filter button:not([aria-pressed=true]){color:#e4eafa}
+.k-copy-error{padding:16px;background:#fff1d9;color:#522606;text-align:center}
+.k-copy-error button{border:1px solid currentColor;cursor:pointer;border-radius:8px;padding:8px 12px}

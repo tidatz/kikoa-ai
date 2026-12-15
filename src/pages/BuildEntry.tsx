@@ -1,3 +1,4 @@
+import {rememberCopy,pendingCopy,finishCopy} from "../lib/template-intent";
 import "./Smart.css";
 import {lazy,Suspense} from "react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
@@ -193,7 +194,7 @@ function BuildScreen() {
     } finally { submitting.current = false; setBusy(false); }
   }, [nav, sw]);
   useEffect(() => {
-    if (!ready || !signedIn || !me || params.get("resume") !== "1" || resumed.current || (draft.attachmentCount && files.length !== draft.attachmentCount)) return;
+    if (!ready || !signedIn || !me || params.has("copy") || params.get("resume") !== "1" || resumed.current || (draft.attachmentCount && files.length !== draft.attachmentCount)) return;
     resumed.current = true;
     if (draft.pending && draft.idea.trim().length >= 20) {
       const claimed = { ...draft, ownerId: me.user.id };
@@ -218,23 +219,36 @@ function BuildScreen() {
     else { if (!persisted) setStatus("This browser is blocking local storage. Allow it so your idea survives email confirmation."); opener.current = sendButton.current; setIntro(true); }
   };
 
-  const useTemplate = async () => {
-    if (!preview) return;
+  const [copyFailure,failCopy]=useState("");
+  const autoCopy=useRef(false);
+  const useTemplate = useCallback(async (template:string,existing?:string) => {
+    if (!ready || submitting.current) return;
     if (!signedIn) {
-      update(preview.idea, preview.id); close();
-      requestAnimationFrame(() => { input.current?.focus(); input.current?.scrollIntoView({ block: "center" }); });
+      try { nav("/login?next="+encodeURIComponent(rememberCopy(template))); }
+      catch { setTemplateError("Allow browser storage or sign in before copying.");failCopy("Allow browser storage or sign in before copying."); }
       return;
     }
-    if (submitting.current) return;
-    submitting.current = true;
-    setBusy(true); setTemplateError("");
-    if (copyId.current?.template !== preview.id) copyId.current = { template: preview.id, id: crypto.randomUUID() };
+    if(!me)return;
+    submitting.current=true;
+    setBusy(true);setTemplateError("");failCopy("");
+    const id=existing??(copyId.current?.template===template?copyId.current.id:crypto.randomUUID());
+    copyId.current={template,id};
     try {
-      const result = await api.post<{ project: { id: string } }>(`/starters/${preview.id}/copy`, { copyId: copyId.current.id });
-      nav(`/app/projects/${result.project.id}`, { replace: true });
-    } catch (e) { setTemplateError(e instanceof Error ? e.message : "Could not open the template."); }
-    finally { submitting.current = false; setBusy(false); }
-  };
+      const result=await api.post<{project:{id:string}}>("/starters/"+template+"/copy",{copyId:id});
+      finishCopy(id);
+      nav("/app/projects/"+result.project.id,{replace:true});
+    }catch(e){
+      const message=e instanceof Error?e.message:"Unable to copy template.";
+      setTemplateError(message);failCopy(message);
+    }finally{submitting.current=false;setBusy(false)}
+  },[ready,signedIn,me,nav]);
+  useEffect(()=>{
+    if(!ready||!signedIn||!me||!params.has("copy")||autoCopy.current)return;
+    autoCopy.current=true;
+    const choice=pendingCopy(params.get("copy"),me.user.id);
+    if(choice)void useTemplate(choice.template,choice.id);
+    else failCopy(sw?"Chagua template tena.":"Select the template again to continue.");
+  },[ready,signedIn,me,params,useTemplate,sw]);
 
   return <main lang={sw?"sw":"en"} className="k-builder kv2" data-theme={dark?"dark":"light"}>
     <header className="k-entry-head"><div>
@@ -252,6 +266,8 @@ function BuildScreen() {
         </details>
       </div> : <div className="k-entry-account"><Link to="/pricing" className="k-entry-pricing">Pricing</Link><Link className="k-entry-signin" to={`/login?next=${encodeURIComponent("/build")}`}>Sign in</Link></div>}
     </div></header>
+    {copyFailure&&!preview&&<div role="alert" className="k-copy-error">{copyFailure} {copyId.current&&<button disabled={busy} onClick={()=>void useTemplate(copyId.current!.template,copyId.current!.id)}>{sw?"Jaribu tena":"Retry copy"}</button>}</div>}
+    {busy&&copyId.current&&!preview&&<div role="status" className="k-copy-error">{sw?"Inanakili mradi…":"Copying project…"}</div>}
     <section className="k-entry-hero">
       <div className="k-entry-stage">
         <div className="k-intro">
@@ -317,10 +333,7 @@ function BuildScreen() {
         </button></div>)}
         <p className="k-empty" role="status">{sw ? "Hakuna template ya kundi hili." : "No matching project templates."}</p>
       </div>
-      {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={idea=>{
-        if(busy || staging || (draft.idea.trim() && !confirm(sw?"Badilisha wazo uliloandika?":"Replace the current draft?")))return;
-        update(idea,"");setPlanOnly(true);input.current?.scrollIntoView({block:"center"});input.current?.focus();
-      }}/></Suspense>}
+      {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={id=>void useTemplate(id)}/></Suspense>}
     </section>
     <footer className="k-entry-foot"><Link to="/pricing">Pricing</Link><Link to="/terms">Terms</Link><Link to="/privacy">Privacy</Link></footer>
     <dialog ref={dialog} className={`k-entry-dialog ${preview ? "k-entry-preview" : ""}`} onCancel={e => { e.preventDefault(); close(); }} aria-labelledby="k-dialog-title">
@@ -329,7 +342,7 @@ function BuildScreen() {
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">{!signedIn ? "Interactive preview only. Database features depend on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : signedIn ? "Copy to projects" : "Use this template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{!signedIn ? "Sign in to copy this project. Database access depends on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate(preview.id)}>{busy ? "Opening template…" : sw?"Tumia template":"Use template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && (planOnly ? `Plan only · ${planPrice} AI Coins.` : `Planning and the first build use up to ${price} AI Coins.`)}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>
