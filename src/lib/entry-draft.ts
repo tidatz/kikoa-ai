@@ -1,6 +1,6 @@
 const KEY = "kikoa.entry.v1";
 const TTL = 7 * 24 * 3600 * 1000;
-export type EntryDraft = { id: string; idea: string; template: string; pending: boolean; maxCoins?: number; attachmentCount?: number; attachmentDraftId?: string; ownerId?: string; savedAt: number };
+export type EntryDraft = { id: string; idea: string; template: string; pending: boolean; mode?: 'plan' | 'build'; maxCoins?: number; planMaxCoins?: number; attachmentCount?: number; attachmentDraftId?: string; ownerId?: string; savedAt: number };
 let fallback: EntryDraft | null = null;
 
 export const emptyEntry = (): EntryDraft => ({ id: crypto.randomUUID(), idea: "", template: "", pending: false, savedAt: Date.now() });
