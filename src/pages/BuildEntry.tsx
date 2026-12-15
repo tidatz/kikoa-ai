@@ -1,4 +1,5 @@
 import "./Smart.css";
+import {lazy,Suspense} from "react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, ArrowUp, ShoppingBag, CalendarDays, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
@@ -14,6 +15,7 @@ import { BUILDER_PROMPT_LIMIT } from "../lib/attachment-limits";
 import { readEntryFiles, saveEntryFiles } from "../lib/entry-files";
 import "./Entry.css";
 
+const WorkflowGallery=lazy(()=>import("../components/WorkflowGallery"));
 const nextParam = encodeURIComponent(continueUrl);
 export default function BuildEntry() {
   const auth = useAuth();
@@ -22,7 +24,10 @@ export default function BuildEntry() {
 
 function BuildScreen() {
 
-  const [sw,setSw] = useState(()=>document.documentElement.lang==="sw" || navigator.language.startsWith("sw"));
+  const [sw,setSw] = useState(()=>{
+    try { const lang=localStorage.getItem("kikoa.language");if(lang)return lang==="sw"; } catch {}
+    return navigator.language.startsWith("sw");
+  });
   const [search,setSearch] = useState("");
   const { ready, signedIn, me, logout } = useAuth();
   const location = useLocation();
@@ -203,7 +208,7 @@ function BuildScreen() {
     finally { submitting.current = false; setBusy(false); }
   };
 
-  return <main className="k-builder kv2">
+  return <main lang={sw?"sw":"en"} className="k-builder kv2">
     <header className="k-entry-head"><div>
       <Link to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
       {signedIn ? <div className="k-entry-account">
@@ -223,7 +228,7 @@ function BuildScreen() {
       <div className="k-entry-stage">
         <div className="k-intro">
           <p>ONE PROMPT. ONE SYSTEM.</p>
-          <button className="k-lang" type="button" onClick={()=>setSw(!sw)}>{sw ? "English" : "Kiswahili"}</button>
+          <button className="k-lang" type="button" onClick={()=>{setSw(!sw);try{localStorage.setItem("kikoa.language",sw?"en":"sw")}catch{}}}>{sw ? "English" : "Kiswahili"}</button>
           <h1>{sw ? <>Unataka kujenga<span> nini leo?</span></> : <>What will you build<span> today?</span></>}</h1>
           <div>{sw ? "Eleza wazo lako, watumiaji na kazi kuu ya mfumo." : "Describe your idea, who it’s for and what it should do."}</div>
         </div>
@@ -262,7 +267,7 @@ function BuildScreen() {
         </p>}
       </div>
     </section>
-    <EntryRecent enabled={ready && signedIn} />
+    <EntryRecent enabled={ready && signedIn} sw={sw} />
     <section className="k-gallery" id="templates" aria-labelledby="k-gallery-title">
       <div className="k-library-head"><h2 id="k-gallery-title">{sw ? "Anza na template" : "Start from a template"}</h2>
       <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={sw ? "Tafuta template…" : "Search templates…"} aria-label="Search templates" /></div>
@@ -276,8 +281,12 @@ function BuildScreen() {
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
           <span className="k-template-kind">{t.kind}</span>
         </button>)}
-        <p className="k-empty" role="status">{sw ? "Hakuna template iliyopatikana." : "No matching templates."}</p>
+        <p className="k-empty" role="status">{sw ? "Hakuna template ya kundi hili." : "No matching project templates."}</p>
       </div>
+      {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={idea=>{
+        if(busy || staging || (draft.idea.trim() && !confirm(sw?"Badilisha wazo uliloandika?":"Replace the current draft?")))return;
+        update(idea,"");setPlanOnly(true);input.current?.scrollIntoView({block:"center"});input.current?.focus();
+      }}/></Suspense>}
     </section>
     <footer className="k-entry-foot"><Link to="/pricing">Pricing</Link><Link to="/terms">Terms</Link><Link to="/privacy">Privacy</Link></footer>
     <dialog ref={dialog} className={`k-entry-dialog ${preview ? "k-entry-preview" : ""}`} onCancel={e => { e.preventDefault(); close(); }} aria-labelledby="k-dialog-title">
@@ -286,9 +295,9 @@ function BuildScreen() {
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">{!signedIn ? "Interactive preview only. Database features depend on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : "Use this template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{!signedIn ? "Interactive preview only. Database features depend on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate()}>{busy ? "Opening template…" : signedIn ? "Copy to projects" : "Use this template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
-        <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && `Planning and the first build use up to ${price} AI Coins.`}</p>
+        <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && (planOnly ? `Plan only · ${planPrice} AI Coins.` : `Planning and the first build use up to ${price} AI Coins.`)}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>
       </> : null}
     </dialog>

@@ -20,18 +20,20 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
   const url=server.resolvedUrls!.local[0];
   const p=await browser.newPage({locale:"en-US"});
   p.setDefaultTimeout(10000);
-  const errors:string[]=[], sent:any[]=[];
+  const errors:string[]=[], sent:any[]=[], edits:any[]=[];
   p.on("pageerror",(e:Error)=>errors.push(e.message));
   await p.route("**/*",async (route:any)=>{
     const req=route.request(), u=new URL(req.url());
     if(!u.href.startsWith(url)) return route.abort();
     if(!u.pathname.startsWith("/api/")) return route.continue();
     const key=u.pathname.slice(5);
+    if(req.method()==="PUT") edits.push(req.postDataJSON());
     if(req.method()==="POST" && key.endsWith("/messages")) sent.push(req.postDataJSON());
     const data:Record<string,unknown>={
       "public/entry-pricing":{plan:1,build:3},me:{user:{id:"test",role:"user",emailVerified:true},balance:20,features:[],plan:{}},
       "projects/demo":{project:{name:"Demo",id:"demo",status:"ready_for_review"},files:[{path:"index.html"}],versions:[],jobs:[],access:"write"},
       "projects/demo/preview-url":{url:"about:blank",expiresAt:"2099-01-01"},
+      "projects/demo/files/content":{content:"<h1>Kikoa</h1><p>Keep</p>",sha:"f".repeat(64)},
       estimate:{modify:1}
     };
     return route.fulfill({json:{ok:true,data:data[key]??[]}});
@@ -40,11 +42,28 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
     await p.setViewportSize({width,height:800});
     await p.goto(url+"build");
     await p.locator(".k-entry-composer textarea:enabled").fill("");
-    await p.locator(".k-lang").click();
+    if(await p.locator(".k-lang").innerText()==="Kiswahili")await p.locator(".k-lang").click();
     await p.locator(".k-draft-info").click();
     assert.match(await p.locator(".k-entry-status").first().innerText(),/Mpango pekee/);
     await p.getByRole("button",{name:"Duka",exact:true}).click();
     assert.match(await p.locator("textarea").first().inputValue(),/Nijengee duka/);
+    if(width===390){
+      await p.locator(".kw-list button").first().waitFor();
+      assert.equal(await p.locator(".kw-list button").count(),13);
+      for(const btn of await p.locator(".kw-list button").all()){
+        await btn.click();
+        const demo=p.locator(".kw-sample");
+        await demo.locator("form input").first().fill("Test");
+        await demo.locator("form input").last().fill("15000");
+        await demo.locator("form button").click();
+        const stage=demo.locator('select[aria-label="Status"]');
+        await stage.selectOption("1");
+        assert.equal(await stage.inputValue(),"1");
+        await demo.locator('input[aria-label="Search records"]').fill("other");
+        assert.equal(await stage.count(),0);
+        await p.getByRole("button",{name:"Close",exact:true}).click();
+      }
+    }
     await p.locator("input[type=search]").fill("zuri");
     assert.equal(await p.locator(".k-template").count(),1);
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
@@ -57,6 +76,17 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
     await p.locator(".workspace-send-button").click();
     await p.waitForFunction(()=>!(document.querySelector("#workspace-chat-message") as HTMLTextAreaElement)?.value);
     assert.equal(sent.at(-1)?.mode,"plan");
+    if(await p.locator("#workspace-tab-preview").isVisible())await p.locator("#workspace-tab-preview").click();
+    await p.locator(".kv-edit").click();
+    await p.locator(".kv-layout summary").filter({hasText:"360px fits"}).waitFor();
+    const layout=p.frameLocator('iframe[title="Safe layout"]');
+    await layout.locator("p").click();
+    assert.equal(await p.locator(".kv-properties textarea").inputValue(),"Keep");
+    await layout.locator("h1").click();
+    await p.locator(".kv-properties textarea").fill("Karibu");
+    await p.getByRole("button",{name:"Save edit"}).click();
+    await p.locator(".kv-editor").waitFor({state:"detached"});
+    assert.deepEqual(edits.at(-1),{content:"<h1>Karibu</h1><p>Keep</p>",path:"index.html",expectedSha:"f".repeat(64)});
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
   assert.equal(sent.length,3);
