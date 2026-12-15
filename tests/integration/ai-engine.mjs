@@ -1,0 +1,83 @@
+import {readFile,readdir} from "node:fs/promises";
+import {registerHooks} from "node:module";
+import {PGlite} from "@electric-sql/pglite";
+import {drizzle} from "drizzle-orm/pglite";
+import test from "node:test";
+import assert from "node:assert/strict";
+import {randomUUID} from "node:crypto";
+test("plan, approved build, advice, truncated edit, recovery and stale edits with a simulated model",async()=>{
+ const pg=new PGlite(),id=randomUUID(),specId=randomUUID();
+ const hooks=registerHooks({load(url,ctx,next){
+   if(url.endsWith("/db/index.ts"))return {format:"module",shortCircuit:true,source:"export const db=globalThis.localDb"};
+   if(url.endsWith("/ai/gateway.ts"))return {format:"module",shortCircuit:true,source:"export const runAi=req=>globalThis.fixture(req),parseJson=JSON.parse"};
+   return next(url,ctx);
+ }});
+ try{
+ globalThis.localDb=drizzle({client:pg});
+ const migrationRoot = new URL("../../netlify/database/migrations/",import.meta.url);
+ for (const entry of (await readdir(migrationRoot,{withFileTypes:true})).filter(e=>e.isDirectory()).sort((a,b)=>a.name.localeCompare(b.name))) {
+   const migration = new URL(entry.name+"/migration.sql",migrationRoot);
+   try { await pg.exec(await readFile(migration,"utf8")); } catch (e) { throw new Error("Could not apply "+entry.name,{cause:e}); }
+ }
+ await pg.exec(`
+ insert into profiles(id,email) values ('alice','owner@example.invalid');
+ insert into projects(id,owner_id,name,slug) values('${id}','alice','Booking','booking');
+ insert into project_specs(id,project_id,version,brief) values('${specId}','${id}',1,'{"idea":"Nijengee mfumo wa kuhifadhi vyumba"}');
+ `);
+ const {runPlan,runBuild,runModify}=await import("../../server/engine/orchestrator.ts");
+ const {zuriBookingFiles}=await import("../../server/engine/zuri-booking.ts");
+ const files=zuriBookingFiles();
+ const block=([path,content])=>'<<<FILE path="'+path+'">>>\n'+content+'\n<<<END FILE>>>';
+ const job=async(kind,mode)=>{
+   const j={kind,projectId:id,userId:"alice",id:randomUUID(),input:{specId,mode,message:"Badilisha jina"}};
+   await pg.query("insert into job_runs(id,user_id,project_id,kind,status) values($1,'alice',$2,$3,'running')",[j.id,id,kind]);
+   try{return await ({plan:runPlan,build:runBuild,modify:runModify}[kind])(j)}
+   finally{await pg.query("update job_runs set status='succeeded' where id=$1",[j.id])}
+ };
+ const read=async()=>Object.fromEntries((await pg.query("select path,content from project_files")).rows.map(r=>[r.path,r.content]));
+ const versions=async()=>(await pg.query("select * from project_versions order by number")).rows;
+ globalThis.fixture=async({route})=>({text:{
+   requirements:JSON.stringify({summary:"Booking",pages:[{name:"Booking",path:"index.html"}],database:{required:true}}),
+   architecture:JSON.stringify({techProfile:"static-supabase",tasks:[{title:"Booking",files:Object.keys(files)}]}),
+   codegen:Object.entries(files).map(block).join("\n"),
+   review:"Jibu"
+ }[route]});
+ await job("plan");
+ await assert.rejects(job("build"),/approved/);
+ await pg.exec("update project_specs set status='approved'");
+ const build=await job("build");
+ assert.ok(build.ok,build.error+JSON.stringify((await pg.query("select result from tasks")).rows));
+ const before=await read();
+ for(const path of Object.keys(files))assert.equal(before[path].trim(),files[path].trim());
+ for(const mode of ["ask","plan"])assert.ok((await job("modify",mode)).ok);
+ assert.deepEqual(await read(),before);
+ let calls=0;
+ globalThis.fixture=async()=>{calls++;return {text:'<<<FILE path="index.html">>>\npartial'}};
+ await assert.rejects(job("modify","edit"),/token limit/);
+ assert.equal(calls,2);
+ assert.equal((await versions()).length,1);
+ assert.deepEqual(await read(),before);
+ const edit=block(["index.html",before["index.html"].replace("<title>","<title>Karibu ")]);
+ globalThis.fixture=async()=>({text:edit+'\n<<<PATCH path="booking.js">>><<<END PATCH>>>'});
+ await assert.rejects(job("modify","edit"),/Malformed file/);
+ assert.deepEqual(await read(),before);
+ globalThis.fixture=async()=>({text:edit});
+ const result=await job("modify","edit");
+ assert.ok(result.ok,result.error);
+ assert.match((await read())["index.html"],/<title>Karibu /);
+ const history=await versions();
+ assert.equal(history[1].label,"Before AI edit");
+ assert.deepEqual(history[1].files,before);
+ const {restoreCheckpoint}=await import("../../server/engine/files.ts");
+ const {asSystem}=await import("../../server/db.ts");
+ await asSystem(tx=>restoreCheckpoint(tx,id,history[1].id));
+ assert.deepEqual(await read(),before);
+ globalThis.fixture=async()=>{
+   await pg.exec("update project_files set content='newer' where path='index.html'");
+   return {text:edit};
+ };
+ await assert.rejects(job("modify","edit"),/Files changed/);
+ assert.equal((await read())["index.html"],"newer");
+ assert.equal((await versions()).length,4);
+ }finally{hooks.deregister();delete globalThis.localDb;delete globalThis.fixture;await pg.close()}
+});

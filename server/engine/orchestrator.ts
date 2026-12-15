@@ -3,7 +3,7 @@ import { rankPaths, limitedOutput } from "./context.ts";
 import { socialFeatures, socialGuidance, requireSocialBackend } from "./social.ts";
 import { loadReferenceMedia, referenceText } from "../attachments.ts";
 import type { AiMedia } from "../ai/attachment-parts.ts";
-import { and, eq, asc, desc } from "drizzle-orm";
+import { and, eq, asc, desc, sql } from "drizzle-orm";
 import { projects, projectSpecs, tasks, messages, conversations, testRuns, buildRuns, integrations } from "../../db/schema.ts";
 import { asSystem } from "../db.ts";
 import { runAi, parseJson } from "../ai/gateway.ts";
@@ -168,8 +168,25 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   });
   if (!completeBlocks(res.text))throw new Error("Model output hit the token limit or included incomplete changes. No partial edits were saved.");
   const { ops, summary } = parseOps(res.text);
+  const requested = res.text.match(/<<<(?:FILE|PATCH|DELETE)\b/g)?.length ?? 0;
+  const edits = ops.reduce((n, op) => n + (op.op === "patch" ? op.edits.length : 0), 0);
+  if (ops.length !== requested || edits !== (res.text.match(/<<<FIND>>>/g)?.length ?? 0)) {
+    throw new Error("Malformed file instructions. No partial edits were saved.");
+  }
   if (!ops.length) throw new Error("The engineer returned no file changes.");
-  const results = await asSystem((tx) => applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }, { requireAll: true }));
+  const results = await asSystem(async (tx) => {
+    if (job.kind === "modify") {
+      await tx.execute(sql`select id from projects where id=${project.id} for update`);
+      const current = templateExportFiles(await filesMap(tx, project.id));
+      if (Object.keys(files).length !== Object.keys(current).length ||
+          Object.keys(files).some(path => files[path] !== current[path])) {
+        throw new Error("Files changed during generation. Reload the project and review the latest version before retrying.");
+      }
+      // Commit the recovery point and the complete edit together. Debug rounds keep this same baseline.
+      if (route === "codegen") await createCheckpoint(tx, project.id, "Before AI edit", job.id);
+    }
+    return applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }, { requireAll: true });
+  });
   for (const r of results) await addEvent(job.id, r.ok ? "file" : "file_error", `${r.op} ${r.path}${r.ok ? "" : ` — ${r.error}`}`, { path: r.path, op: r.op });
   return { results, summary };
 }

@@ -24,6 +24,9 @@ export default function BuildEntry() {
 
 function BuildScreen() {
 
+  const [dark,setDark]=useState(()=>{
+    try { return localStorage.getItem("kikoa.builder.theme")==="dark"; } catch { return false; }
+  });
   const [sw,setSw] = useState(()=>{
     try { const lang=localStorage.getItem("kikoa.language");if(lang)return lang==="sw"; } catch {}
     return navigator.language.startsWith("sw");
@@ -208,7 +211,7 @@ function BuildScreen() {
     finally { submitting.current = false; setBusy(false); }
   };
 
-  return <main lang={sw?"sw":"en"} className="k-builder kv2">
+  return <main lang={sw?"sw":"en"} className="k-builder kv2" data-theme={dark?"dark":"light"}>
     <header className="k-entry-head"><div>
       <Link to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
       {signedIn ? <div className="k-entry-account">
@@ -228,6 +231,10 @@ function BuildScreen() {
       <div className="k-entry-stage">
         <div className="k-intro">
           <p>ONE PROMPT. ONE SYSTEM.</p>
+          <button className="k-theme" type="button" aria-pressed={dark} onClick={()=>{
+            setDark(!dark);
+            try { localStorage.setItem("kikoa.builder.theme",dark?"light":"dark"); } catch {}
+          }}>{sw?"Mandhari meusi":"Dark mode"}</button>
           <button className="k-lang" type="button" onClick={()=>{setSw(!sw);try{localStorage.setItem("kikoa.language",sw?"en":"sw")}catch{}}}>{sw ? "English" : "Kiswahili"}</button>
           <h1>{sw ? <>Unataka kujenga<span> nini leo?</span></> : <>What will you build<span> today?</span></>}</h1>
           <div>{sw ? "Eleza wazo lako, watumiaji na kazi kuu ya mfumo." : "Describe your idea, who it’s for and what it should do."}</div>

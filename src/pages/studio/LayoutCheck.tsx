@@ -59,12 +59,18 @@ export default function LayoutCheck({source,path,id,paths,choose}:{source:string
      const attr=render(doc,source,css.map(x=>x.content).join("\n"));
      setMarker(attr);
      const notes:string[]=[];
-     for(const w of [360,768,1280]){
-       frame.style.width=w+"px";
-       const width=doc.documentElement.scrollWidth;
-       notes.push(w+"px "+(width>w+1?"overflow":"fits"));
+     const previous=frame.style.cssText;
+     try {
+       frame.style.maxWidth="none";
+       for(const w of [360,768,1280]){
+         frame.style.width=w+"px";
+         const measured=frame.offsetWidth;
+         const root=doc.documentElement;
+         notes.push(w+"px "+(measured!==w || root.clientWidth!==w?"unverified":root.scrollWidth>w?"overflow":"fits"));
+       }
+     } finally {
+       frame.style.cssText=previous;
      }
-     frame.style.width="100%";
      const unnamed=Array.from(doc.querySelectorAll("button,a,input,textarea,select")).filter(x=>!x.textContent?.trim()&&!x.getAttribute("aria-label")&&!x.getAttribute("aria-labelledby")&&!(x as HTMLInputElement).labels?.length&&x.getAttribute("type")!=="hidden").length;
      show(notes.join(" · ")+(unnamed?" · "+unnamed+" controls need label review":""));
    };
