@@ -64,6 +64,7 @@ async function invoke(route: ModelRoute, call: AiCall, timeoutMs: number): Promi
     model: route.model, contents: parts.length ? [{ role: "user", parts: [{ text: call.prompt }, ...parts] }] : call.prompt,
     config: { systemInstruction: call.system, maxOutputTokens: route.maxOutputTokens, abortSignal: signal },
   });
+  if (res.candidates?.[0]?.finishReason === "MAX_TOKENS") throw new Error("Model output hit the token limit before finishing.");
   return { text: res.text ?? "", inputTokens: res.usageMetadata?.promptTokenCount ?? 0, outputTokens: res.usageMetadata?.candidatesTokenCount ?? 0, model: route.model, provider: "gemini" };
 }
 

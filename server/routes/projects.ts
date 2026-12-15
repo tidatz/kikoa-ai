@@ -1,3 +1,4 @@
+import { modes, resolveMode } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
@@ -326,7 +327,7 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
 
 projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), references: ReferenceInput }));
+  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), mode: z.enum(modes).optional(), references: ReferenceInput }));
   const pricing = await getSetting("ai.pricing");
   const projectId = c.req.param("id");
   const requestKey = idem(c);
@@ -340,6 +341,7 @@ projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async 
     return job;
   });
   if (previous) return ok(c, { jobId: previous.id }, 202);
+  const mode = resolveMode(input.content, input.mode);
   const attachments = await resolveReferences(u.id, input.references);
   const project = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
@@ -350,7 +352,7 @@ projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async 
     await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId: project.id, role: "user", content: input.content }).onConflictDoNothing();
     return project;
   });
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { message: input.content, references: attachments.references, attachmentKeys: attachments.mediaKeys }, idempotencyKey: jobKey, coins: pricing.modify, reason: `Change: ${input.content.slice(0, 60)}`, origin: origin(c) });
+  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { mode, message: input.content, references: attachments.references, attachmentKeys: attachments.mediaKeys }, idempotencyKey: jobKey, coins: pricing.modify, reason: `${mode}: ${input.content.slice(0, 60)}`, origin: origin(c) });
   return ok(c, { jobId: job.id }, 202);
 });
 

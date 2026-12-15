@@ -1,0 +1,21 @@
+.k-builder.kv2{background:#f6f7fc;font-family:system-ui,sans-serif}
+.kv2 .k-entry-head{background:#0d1230;border-color:#ffffff12}
+.kv2 .k-entry-hero{background:radial-gradient(ellipse 60% 90% at 48% 116%,#5144a8,transparent),radial-gradient(ellipse 80% 100% at 92% 92%,#153572,transparent),#0d1230}
+.kv2 .k-entry-stage{position:relative;padding-top:clamp(62px,6vw,86px)}
+.kv2 .k-lang{position:absolute;top:12px;right:18px;color:#d7defd;font-size:13px;border:1px solid #ffffff38;padding:6px 14px;border-radius:22px;cursor:pointer}
+.kv2 .k-intro h1 span{color:#adbcff}
+.kv2 .k-intro p{color:#a8dfff}
+.kv2 .k-entry-composer{min-height:152px;box-shadow:0 0 0 5px #ffffff16,0 18px 60px #08082344;padding-bottom:74px}
+.kv2 .k-entry-send,.kv2 .k-filter button[aria-pressed=true]{background:#5145ce}
+.kv2 .k-draft-info{position:absolute;right:84px;bottom:30px;font-size:12px;color:#505d74}
+.kv2 .k-library-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin:0 .9vw 18px}
+.kv2 .k-library-head h2{margin:0;font-family:inherit;font-weight:680}
+.kv2 .k-library-head input{min-width:0;width:min(100%,232px);background:white;border:1px solid #ced4e7;padding:9px 15px;border-radius:12px;font-size:16px}
+.kv2 .k-template{border-radius:18px;padding:8px 8px 14px;background:white;box-shadow:0 1px 3px #1f215914;border:1px solid #e5e7f0}
+.kv2 .k-template:hover,.kv2 .k-template:focus-visible{border-color:#6355da;box-shadow:0 6px 22px #36307c1c}
+.kv2 .k-empty:not(:only-child){display:none}
+.kv2 .k-empty{grid-column:1/-1;padding:32px;text-align:center}
+@media(max-width:540px){.kv2 .k-library-head input{width:100%}.kv2 .k-draft-info{right:66px;bottom:23px;font-size:11px}.kv2 .k-template{padding:5px 5px 10px}.kv2 .k-template-line{font-size:14px}.kv2 .k-template-kind{font-size:12px}}
+.kv2 button.k-draft-info{cursor:pointer;background:#f3f4fc;color:#403790;padding:8px 11px;border-radius:10px;bottom:22px;font-weight:600}
+.kv2 button.k-draft-info[aria-pressed=true]{background:#e1e6ff;box-shadow:0 0 0 1px #b7bfe8}
+@media(max-width:540px){.kv2 button.k-draft-info{bottom:14px}}

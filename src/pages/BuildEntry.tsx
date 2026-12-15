@@ -1,3 +1,4 @@
+import "./Smart.css";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, ArrowUp, ShoppingBag, CalendarDays, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
@@ -20,6 +21,9 @@ export default function BuildEntry() {
 }
 
 function BuildScreen() {
+
+  const [sw,setSw] = useState(()=>document.documentElement.lang==="sw" || navigator.language.startsWith("sw"));
+  const [search,setSearch] = useState("");
   const { ready, signedIn, me, logout } = useAuth();
   const location = useLocation();
   const nav = useNavigate();
@@ -66,6 +70,8 @@ function BuildScreen() {
   const [intro, setIntro] = useState(false);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [planPrice,setPlanPrice] = useState<number|null>(null);
+  const [planOnly,setPlanOnly] = useState(false);
   const [price, setPrice] = useState<number | null>(null);
   const [pricingError,setPricingError] = useState(false);
   const [reloadPrice,setReloadPrice] = useState(0);
@@ -76,7 +82,7 @@ function BuildScreen() {
     setPricingError(false);
     api.get<{plan:number;build:number}>("/public/entry-pricing",controller.signal).then(p=>{
       if (![p.plan,p.build,p.plan+p.build].every(v=>Number.isSafeInteger(v)&&v>=0)) throw Error("Invalid price");
-      if (active) setPrice(p.plan+p.build);
+      if (active) { setPlanPrice(p.plan); setPrice(p.plan+p.build); }
     }).catch(()=>{if(active)setPricingError(true)}).finally(()=>clearTimeout(timeout));
     return ()=>{active=false;clearTimeout(timeout);controller.abort()};
   },[reloadPrice]);
@@ -170,9 +176,9 @@ function BuildScreen() {
     if (!ready || busy || staging || selectionLock.current) return;
     if (signedIn && !me) { setStatus("Your sign-in is still loading. Try again shortly."); return; }
     if (missingFiles || (!signedIn && files.length && !storageOK)) { setStatus("Resolve the attachment notice before sending."); return; }
-    if (draft.idea.trim().length < 20) { setStatus("Describe your idea in at least 20 characters."); input.current?.focus(); return; }
+    if (draft.idea.trim().length < 20) { setStatus(sw ? "Eleza wazo lako kwa angalau herufi 20." : "Describe your idea in at least 20 characters."); input.current?.focus(); return; }
     if (price === null) { setStatus("Couldn’t load the AI Coin price. Refresh before sending. Your draft is saved."); return; }
-    const d = { ...draft, ownerId: me?.user.id, pending: true, idea: draft.idea.trim(), maxCoins: price ?? undefined,
+    const d = { ...draft, ownerId: me?.user.id, pending: true, idea: draft.idea.trim(), maxCoins: planOnly ? undefined : price,
       attachmentDraftId: files.length ? fileKey.current : undefined, attachmentCount: files.length };
     const persisted = store(d);
     if (signedIn) void start(d, files);
@@ -197,7 +203,7 @@ function BuildScreen() {
     finally { submitting.current = false; setBusy(false); }
   };
 
-  return <main className="k-builder">
+  return <main className="k-builder kv2">
     <header className="k-entry-head"><div>
       <Link to="/" aria-label="Kikoa home"><img src="/kikoa/brand.webp" width="117" height="35" alt="Kikoa" /></Link>
       {signedIn ? <div className="k-entry-account">
@@ -217,18 +223,22 @@ function BuildScreen() {
       <div className="k-entry-stage">
         <div className="k-intro">
           <p>ONE PROMPT. ONE SYSTEM.</p>
-          <h1>What will you build<span> today?</span></h1>
-          <div>Describe a website or app in English or Kiswahili.</div>
+          <button className="k-lang" type="button" onClick={()=>setSw(!sw)}>{sw ? "English" : "Kiswahili"}</button>
+          <h1>{sw ? <>Unataka kujenga<span> nini leo?</span></> : <>What will you build<span> today?</span></>}</h1>
+          <div>{sw ? "Eleza wazo lako, watumiaji na kazi kuu ya mfumo." : "Describe your idea, who it’s for and what it should do."}</div>
         </div>
         <form className="k-entry-composer" onSubmit={submit}>
           {draft.template && <button type="button" className="k-entry-chip" onClick={() => update(draft.idea, "")} aria-label="Remove selected template">{ENTRY_TEMPLATES.find(t => t.id === draft.template)?.name} <X size={13} /></button>}
           <textarea ref={input} value={draft.idea} onChange={e => update(e.target.value, draft.template)}
-            placeholder="Describe your website or app..." aria-label="Describe your website or app" maxLength={BUILDER_PROMPT_LIMIT} rows={2} disabled={!ready || busy} />
+            placeholder={sw ? "Nijengee duka la mtandaoni lenye…" : "Build an online store with…"} aria-label="Describe your website or app" maxLength={BUILDER_PROMPT_LIMIT} rows={2} disabled={!ready || busy} />
           {files.length > 0 && <ul className="k-entry-attachments" aria-label="Attached references">{files.map((file, index) => <li key={`${file.name}-${index}`}>
             <FileText size={14} aria-hidden /><span title={file.name}>{file.name}</span><button type="button" disabled={staging || busy}
               aria-label={`Remove ${file.name}`} onClick={() => void saveFiles(files.filter((_, i) => i !== index))}><X size={14} aria-hidden /></button>
           </li>)}</ul>}
           <AttachmentPicker wrapperClassName="k-entry-add" className="k-entry-add-button" disabled={!ready || busy || staging} onSelect={chooseAttachments} />
+          <button type="button" className="k-draft-info" aria-pressed={planOnly} disabled={busy || staging} onClick={()=>setPlanOnly(!planOnly)}>
+            {planOnly ? (sw ? "Mpango pekee" : "Plan only") : (sw ? "Panga na ujenge" : "Plan and build")} ⇄
+          </button>
           <button type="submit" className="k-entry-send" ref={sendButton} disabled={!ready || busy || staging} aria-label="Send first prompt"><ArrowUp aria-hidden /></button>
         </form>
         {pricingError && <p role="alert" className="k-entry-status">AI Coin pricing is unavailable. <button className="underline" onClick={()=>{setStatus("");setReloadPrice(n=>n+1)}}>Try again</button></p>}
@@ -237,9 +247,9 @@ function BuildScreen() {
             [ShoppingBag,"Online store","Build a mobile store with a product catalogue, stock tracking and an order dashboard."],
             [CalendarDays,"Bookings","Nijengee mfumo wa kuweka miadi na kalenda ya nafasi zilizo wazi kwa saluni."],
             [MessagesSquare,"Chat app","Create a real-time chat app with private conversations, sign-in and searchable message history."]
-          ] as const).map(([Icon,label,idea])=><button type="button" key={label} disabled={busy||!ready} onClick={()=>{update(idea,"");input.current?.focus()}}><Icon size={16} aria-hidden/>{label}</button>)}
+          ] as const).map(([Icon,label,idea])=><button type="button" key={label} disabled={busy||!ready} onClick={()=>{update(sw ? ({"Online store":"Nijengee duka la mtandaoni lenye bidhaa, stoo na usimamizi wa oda.",Bookings:idea,"Chat app":"Nijengee app ya ujumbe binafsi yenye akaunti na historia ya mazungumzo."})[label] : idea,"");input.current?.focus()}}><Icon size={16} aria-hidden/>{sw ? ({"Online store":"Duka",Bookings:"Miadi","Chat app":"Ujumbe"})[label] : label}</button>)}
         </div>}
-        {price !== null && <p className="k-entry-status">Planning and the first build use up to {price} AI Coins.</p>}
+        {price !== null && <p className="k-entry-status" aria-live="polite">{planOnly ? (sw ? `Mpango pekee · AI Coins ${planPrice}. Utaamua lini ujenge.` : `Plan only · ${planPrice} AI Coins. Review before building.`) : sw ? `Kupanga na kujenga mara ya kwanza kutatumia hadi AI Coins ${price}.` : `Planning and the first build use up to ${price} AI Coins.`}</p>}
         {staging && <p className="k-entry-status" role="status">Preparing attachments…</p>}
         {fileError && <p className="k-entry-status" role="alert">{fileError}</p>}
         {missingFiles && <p className="k-entry-status" role="alert">The saved attachments aren’t available in this browser. Reattach them, or <button type="button" className="k-entry-inline" onClick={() => void saveFiles([])}>remove missing attachments</button>.</p>}
@@ -254,17 +264,19 @@ function BuildScreen() {
     </section>
     <EntryRecent enabled={ready && signedIn} />
     <section className="k-gallery" id="templates" aria-labelledby="k-gallery-title">
-      <h2 id="k-gallery-title">Start from a template</h2>
+      <div className="k-library-head"><h2 id="k-gallery-title">{sw ? "Anza na template" : "Start from a template"}</h2>
+      <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={sw ? "Tafuta template…" : "Search templates…"} aria-label="Search templates" /></div>
       <div className="k-filter" aria-label="Filter templates">
         {["All","Websites","Apps"].map(f => <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>{f}</button>)}
       </div>
       <div className="k-entry-grid">
-        {ENTRY_TEMPLATES.filter(t => filter === "All" || t.category === filter).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
+        {ENTRY_TEMPLATES.filter(t => (filter === "All" || t.category === filter) && [t.name,t.kind,t.idea].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
           {t.id === "baraza" ? <div className="k-thumb k-thumb-baraza"><MessagesSquare /><span>Baraza</span></div> : t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
           : <img className={`k-thumb k-thumb-${t.id}`} src={`/kikoa/${t.id}.webp`} alt="" width="267" height="200" />}
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
           <span className="k-template-kind">{t.kind}</span>
         </button>)}
+        <p className="k-empty" role="status">{sw ? "Hakuna template iliyopatikana." : "No matching templates."}</p>
       </div>
     </section>
     <footer className="k-entry-foot"><Link to="/pricing">Pricing</Link><Link to="/terms">Terms</Link><Link to="/privacy">Privacy</Link></footer>
