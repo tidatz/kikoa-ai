@@ -1,3 +1,4 @@
+import {confirmationCopy} from "../lib/template-intent";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams, Navigate } from "react-router";
 import { Eye, EyeOff } from "lucide-react";
@@ -124,6 +125,7 @@ export function Register() {
       const u = await signup(email.trim(), password);
       if (u.confirmedAt) { await login(email.trim(), password); await refresh(); nav(next, { replace:true }); }
       else {
+        if(next.startsWith("/build?copy=")) confirmationCopy(u.id,next);
         if (checkout) {
           try { rememberCheckoutNext(window.localStorage, checkout, u.id); } catch { /* Storage is restricted in this browser. */ }
         }
@@ -181,7 +183,7 @@ export function RecoveryGate({ children }: { children: ReactNode }) {
       let checkout: string | null = null;
       try { if (me?.user.id) checkout = takeCheckoutNext(window.localStorage, me.user.id); }
       catch { /* Use the usual confirmed-account destination. */ }
-      destination = checkout ?? (readEntry()?.pending ? continueUrl : "/build");
+      destination = (me?.user.id && confirmationCopy(me.user.id)) || (checkout ?? (readEntry()?.pending ? continueUrl : "/build"));
     }
     if (callbackType === "oauth") {
       try {

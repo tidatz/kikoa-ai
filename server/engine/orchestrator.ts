@@ -1,5 +1,5 @@
 import { completeBlocks, schedule, conciseRequest } from "../ai/policy.ts";
-import { rankPaths, limitedOutput } from "./context.ts";
+import { ensureViewport, fileContext, rankPaths, limitedOutput } from "./context.ts";
 import { socialFeatures, socialGuidance, requireSocialBackend } from "./social.ts";
 import { loadReferenceMedia, referenceText } from "../attachments.ts";
 import type { AiMedia } from "../ai/attachment-parts.ts";
@@ -10,7 +10,7 @@ import { runAi, parseJson } from "../ai/gateway.ts";
 import { ANALYST_SYSTEM, ARCHITECT_SYSTEM, ENGINEER_SYSTEM, DEBUG_SYSTEM } from "../ai/prompts.ts";
 import { getSetting } from "../settings.ts";
 import { addEvent, setStage, type JobRow } from "../jobs.ts";
-import { applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
+import { normalizePath, applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
 import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
 import { runStaticChecks, summarize, type Check } from "./qa.ts";
 import { templateExportFiles } from "./template-export.ts";
@@ -153,14 +153,8 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   const memory = String(project.memory || "(none)").slice(-8_000);
   const digest = specDigest(spec);
   const fromReferences = Boolean(spec.brief?.references?.length || spec.brief?.attachmentKeys?.length || spec.brief?.images?.length);
-  let budget = Math.max(0, limits.maxContextChars - instruction.length - listing.length - digest.length - memory.length - 1_000);
-  const included: string[] = [];
-  for (const p of [...new Set(readPaths)]) {
-    if (!(p in files) || p === RESERVED_CONFIG) continue;
-    const block = `--- ${p} ---\n${files[p]}`;
-    if (block.length > budget) continue;
-    budget -= block.length; included.push(block);
-  }
+  const budget = Math.max(0, limits.maxContextChars - instruction.length - listing.length - digest.length - memory.length - 1_000);
+  const {included,partial}=fileContext(files,readPaths.filter(p=>p!==RESERVED_CONFIG),instruction,budget);
   const res = await runAi({
     route, agentRole: route === "debug" ? "debugging_engineer" : "engineer", system: system + REFERENCE_BOUNDARY + socialGuidance(socialFeatures(spec.brief?.idea)), ctx: ctx(job),
     ...media, cacheable: media || fromReferences ? false : undefined,
@@ -168,6 +162,13 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   });
   if (!completeBlocks(res.text))throw new Error("Model output hit the token limit or included incomplete changes. No partial edits were saved.");
   const { ops, summary } = parseOps(res.text);
+  for(const op of ops){
+    const path=normalizePath(op.path);
+    if(op.op!=="patch"&&partial.has(path))
+      throw new Error("Cannot replace a file read only in part. No changes saved. Use a focused patch.");
+    if(job.kind==="build"&&op.op==="write"&&path.endsWith(".html")&&!Object.hasOwn(files,path))
+      op.content=ensureViewport(op.content);
+  }
   const requested = res.text.match(/<<<(?:FILE|PATCH|DELETE)\b/g)?.length ?? 0;
   const edits = ops.reduce((n, op) => n + (op.op === "patch" ? op.edits.length : 0), 0);
   if (ops.length !== requested || edits !== (res.text.match(/<<<FIND>>>/g)?.length ?? 0)) {
@@ -175,7 +176,7 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   }
   if (!ops.length) throw new Error("The engineer returned no file changes.");
   const results = await asSystem(async (tx) => {
-    if (job.kind === "modify") {
+    if (job.kind === "modify" || job.kind === "build") {
       await tx.execute(sql`select id from projects where id=${project.id} for update`);
       const current = templateExportFiles(await filesMap(tx, project.id));
       if (Object.keys(files).length !== Object.keys(current).length ||
@@ -183,7 +184,7 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
         throw new Error("Files changed during generation. Reload the project and review the latest version before retrying.");
       }
       // Commit the recovery point and the complete edit together. Debug rounds keep this same baseline.
-      if (route === "codegen") await createCheckpoint(tx, project.id, "Before AI edit", job.id);
+      if (job.kind==="modify" && route === "codegen") await createCheckpoint(tx, project.id, "Before AI edit", job.id);
     }
     return applyOps(tx, project.id, ops, { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes }, { requireAll: true });
   });
@@ -201,6 +202,12 @@ async function qualityLoop(job: JobRow, project: Project, spec: any, baseProgres
     const started = Date.now();
     const files = await asSystem((tx) => filesMap(tx, project.id));
     checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea) });
+    const criteria=spec.requirements?.acceptanceCriteria;
+    if(Array.isArray(criteria)){
+      for(const [index,item] of criteria.slice(0,30).entries()){
+        if(typeof item==="string"&&item.trim())checks.push({id:"acceptance_"+index,name:"Verify requirement "+(index+1),status:"skipped",critical:false,detail:item.trim().slice(0,600)});
+      }
+    }
     const s = summarize(checks);
     await asSystem(async (tx) => {
       await tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, status: s.status, checks, summary: s.summary });

@@ -31,7 +31,7 @@ export function starterBlueprint(template: EntryTemplate, features: readonly str
     architecture:{techProfile,database:{required:true}},
     message:"Baraza copied. Connect your development Supabase project in Databases and apply both migrations before signing in. Share user IDs privately for direct messages. Messages refresh periodically when Realtime is unavailable.",
   };
-  const files = !backend ? { "index.html": starterSource(template.id) } : booking ? zuriBookingFiles()
+  const files = !backend ? { "index.html": starterSource(template.id) } : booking ? zuriBookingFiles(ownerEmail)
     : staffFactories[template.id as keyof typeof staffFactories](ownerEmail ?? "");
   return {
     techProfile,
@@ -44,7 +44,7 @@ export function starterBlueprint(template: EntryTemplate, features: readonly str
     },
     architecture: { techProfile, database: { required: backend }, ...(contract.runtime && backend ? { serverRuntime: { provider: "supabase-edge", function: "payline" } } : {}) },
     message: booking
-      ? "Zuri Stays includes a real booking-request form and Supabase migration. In Databases, connect your existing development Supabase project and apply migrations. Booking stays disabled until that environment is ready. Publishing requires a separate, verified production database with every checkpoint migration applied, followed by your production approval. Review requests in the Supabase Table Editor: zuri_booking_requests. Only database administrators can read guest contacts. Requests do not confirm room availability or charge guests."
+      ? "Zuri Stays includes a real booking-request form and Supabase migration. In Databases, connect your existing development Supabase project and apply migrations. Booking stays disabled until that environment is ready. Publishing requires a separate, verified production database with every checkpoint migration applied, followed by your production approval. Open Property staff to manage requests. Use your confirmed Supabase owner account and the one-time private setup code in the migration. Keep this migration private. Each listed room has capacity for one reservation at a time. Requests do not confirm room availability or charge guests."
       : backend
         ? `${template.name} is copied with its frontend and real Supabase backend. ${capabilities[template.id as keyof typeof capabilities]} In Databases, connect an existing development Supabase project and apply the migration. Create or sign in to a confirmed Supabase Auth account using your KIKOA owner email, then enter the one-time owner setup code from the PRIVATE OWNER SETUP CODE comment in ${contract.migrationPath}. Keep that migration private. To grant another confirmed user access, a database administrator can add their Supabase Auth user ID to kikoa_staff with role member. Publishing requires a separate verified production database and the exact migrations, then production approval.${contract.runtime ? " Set SNIPPE_API_KEY and SNIPPE_WEBHOOK_SECRET in that Supabase project's Edge Function secrets, then explicitly deploy and verify the Payline backend from Databases. Payment operations stay disabled until those checks pass." : ""}`
         : `${template.name} is copied as a visual preview. Saving real business data requires a plan with the database feature. This preview does not create bookings, orders, inventory movements, workflow runs or payments.`,

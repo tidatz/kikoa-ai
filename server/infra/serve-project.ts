@@ -1,3 +1,4 @@
+import {previewObserver} from "./preview-observer.ts";
 import { isPublicProjectFile } from "./public-project-files.ts";
 import { RESERVED_CONFIG } from "../engine/registry.ts";
 import { templateBootstrapCodes } from "../engine/template-export.ts";
@@ -13,7 +14,7 @@ const STORAGE_SHIM = `<script>(function(){function m(){var d={};return{getItem:f
 
 const SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-popups-to-escape-sandbox";
 
-export function serveProjectFiles(files: Record<string, string>, subpath: string, opts: { sandboxed: boolean; cache: string; frameAncestors?: string }) {
+export function serveProjectFiles(files: Record<string, string>, subpath: string, opts: { sandboxed: boolean; cache: string; frameAncestors?: string; observe?:boolean }) {
   let path: string;
   try { path = decodeURIComponent(subpath).replace(/^\/+/, ""); }
   catch { return new Response("Invalid path", { status: 400 }); }
@@ -37,6 +38,6 @@ export function serveProjectFiles(files: Record<string, string>, subpath: string
     return new Response("Private owner setup material must be removed from browser assets before previewing or publishing.",
       { status: 503, headers: { ...headers, "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" } });
   }
-  if (ext === "html" && opts.sandboxed) content = content.replace(/<head([^>]*)>/i, (m) => `${m}${STORAGE_SHIM}`);
+  if (ext === "html" && opts.sandboxed) content = content.replace(/<head([^>]*)>/i, (m) => `${m}${STORAGE_SHIM}${opts.observe?previewObserver:""}`);
   return new Response(content, { status, headers: { ...headers, "content-type": TYPES[ext] ?? "application/octet-stream" } });
 }
