@@ -2,7 +2,7 @@ import "./Smart.css";
 import {lazy,Suspense} from "react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, ArrowUp, ShoppingBag, CalendarDays, MessagesSquare, CreditCard, Workflow, X, Menu, FileText } from "lucide-react";
+import { ArrowRight, ArrowUp, ShoppingBag, CalendarDays, MessagesSquare, X, Menu, FileText } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import { api, ApiError } from "../lib/api";
@@ -282,12 +282,14 @@ function BuildScreen() {
         {["All","Websites","Apps"].map(f => <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>{f}</button>)}
       </div>
       <div className="k-entry-grid">
-        {ENTRY_TEMPLATES.filter(t => (filter === "All" || t.category === filter) && [t.name,t.kind,t.idea].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map(t => <button className="k-template" key={t.id} type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
-          {t.id === "baraza" ? <div className="k-thumb k-thumb-baraza"><MessagesSquare /><span>Baraza</span></div> : t.id === "relay" || t.id === "payline" ? <div className={`k-thumb k-thumb-${t.id}`}>{t.id === "relay" ? <Workflow /> : <CreditCard />}<span>{t.name}</span></div>
-          : <img className={`k-thumb k-thumb-${t.id}`} src={`/kikoa/${t.id}.webp`} alt="" width="267" height="200" />}
+        {ENTRY_TEMPLATES.filter(t => (filter === "All" || t.category === filter) && [t.name,t.kind,t.idea].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map(t => <div className="k-showcase" key={t.id}>
+          <div className="k-thumb" aria-hidden="true" inert>
+            <iframe title={t.name} tabIndex={-1} sandbox="" loading="lazy" srcDoc={starterSource(t.id).split("<script")[0]+"</body></html>"} />
+          </div>
+          <button className="k-template" type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
           <span className="k-template-kind">{t.kind}</span>
-        </button>)}
+        </button></div>)}
         <p className="k-empty" role="status">{sw ? "Hakuna template ya kundi hili." : "No matching project templates."}</p>
       </div>
       {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={idea=>{

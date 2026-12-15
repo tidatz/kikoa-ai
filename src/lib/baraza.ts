@@ -13,12 +13,25 @@ button:disabled{opacity:.5}input,textarea{flex:1 1 200px;min-width:0}textarea{wi
 nav{margin:20px 0}article,form{background:white;border:1px solid #d9e2da;border-radius:18px;padding:16px;margin:12px 0}
 article p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}#notice{color:#854522}#identity{display:block;margin:10px 0}
 [hidden]{display:none}#peer{width:100%}#more{margin-bottom:20px}
+body{background:#eff3f7;color:#122c32}main{max-width:740px}
+header{padding:18px 22px;background:#093d41;border-radius:22px;color:#fff}
+h1:before{content:"";display:inline-block;width:23px;height:21px;border-radius:60% 60% 60% 0;background:#96e8bc;margin-right:11px}
+#notice{font-size:14px;line-height:1.5}#identity:empty{display:none}
+nav{border-bottom:1px solid #c3d4d8;margin-bottom:14px;gap:6px}
+nav button{border:0;background:transparent;border-bottom:3px solid transparent;border-radius:0;padding:12px 10px;font-size:14px}
+nav button[aria-pressed=true]{background:transparent;color:#07524b;border-color:#078576}
+article,form{border:1px solid #d4e2e6;box-shadow:0 3px 12px #1e414906}
+article small{display:flex;align-items:center;gap:9px;font-weight:600;color:#356163}
+article small:before{content:"";border-radius:50%;width:28px;height:28px;flex:none;background:linear-gradient(145deg,#92d8c5,#477b87)}
+#send textarea{background:#f3f7f8;border:1px solid transparent}
+button[type=submit]{background:#0a635c}
+@media(max-width:480px){#send button{width:100%}#send textarea{flex-basis:100%}nav{gap:0}}
 </style></head><body><main><header><h1>Baraza</h1><button id="out" hidden>Toka</button></header>
 <small id="identity"></small><p role="status" id="notice">${demo ? "Mfano tu · Ujumbe unabaki hapa hadi ufunge." : "Inaunganisha… Ikiwa inakwama, hakiki muunganisho wa Supabase."}</p>
 <form id="auth" hidden><input type="email" autocomplete="email" aria-label="Barua pepe" placeholder="Barua pepe" required>
 <input type="password" autocomplete="current-password" aria-label="Nenosiri" minlength="8" placeholder="Nenosiri" required>
 <button type="submit">Ingia</button><button type="submit" value="join">Jisajili</button></form>
-<section id="room" hidden><nav><button id="feed" aria-pressed="true">Jamii</button><button id="dm" aria-pressed="false">Ujumbe binafsi</button></nav>
+<section id="room" ${demo?"":"hidden"}><nav><button id="feed" aria-pressed="true">Jamii</button><button id="dm" aria-pressed="false">Ujumbe binafsi</button></nav>
 <input id="peer" aria-label="Kitambulisho cha mpokeaji" hidden placeholder="Bandika kitambulisho cha mpokeaji">
 <form id="send"><textarea maxlength="2000" rows="2" aria-label="Ujumbe" required placeholder="Shiriki wazo lako…"></textarea><button type="submit">Chapisha</button></form>
 <div id="list"></div><button id="more" hidden>Onyesha zaidi</button></section></main>
@@ -61,7 +74,7 @@ async function refresh(){
     if(stamp!==epoch)return;
     const cards=data.slice(0,limit).map(r=>{
       const card=document.createElement("article"),label=document.createElement("small"),body=document.createElement("p");
-      label.textContent=(r.sender===uid?"Mimi":r.sender)+" · "+new Date(r.created_at).toLocaleString("sw-TZ");
+      label.textContent=(r.sender===uid?"Mimi":demo?"Amani · Mfano":r.sender)+" · "+new Date(r.created_at).toLocaleString("sw-TZ");
       body.textContent=r.body;card.append(label,body);return card;
     });
     $("list").replaceChildren(...(cards.length?cards:["Hakuna ujumbe bado."]));
@@ -110,7 +123,7 @@ function subscribe(){
 }
 function session(id){
   uid=id||"";$("room").hidden=!uid;$("auth").hidden=!!uid||demo||!db;$("out").hidden=!uid||demo;
-  $("identity").textContent=uid?"Kitambulisho changu · "+uid:"";
+  $("identity").textContent=uid&&!demo?"Kitambulisho changu · "+uid:"";
   box.value="";$("peer").value="";$("auth").reset();mode(false);
   if(!demo)setTimeout(subscribe,0);
 }
