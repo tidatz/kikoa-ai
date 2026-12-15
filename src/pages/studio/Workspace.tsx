@@ -1,7 +1,7 @@
 import "./Modes.css";
 import { modes, resolveMode, type Mode } from "../../lib/message-mode";
 import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowUpRight, ChevronLeft, Eye, Rocket, Send, RefreshCw, ExternalLink, Monitor, Tablet, Smartphone, FileCode2, FileText, Database, Plug, Settings2,
@@ -18,6 +18,8 @@ import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, Stat
 import "./Workspace.css";
 
 
+
+const VisualStudio=lazy(()=>import("./VisualStudio"));
 
 type Job = { id: string; kind: string; status: string; stage: string | null; progress: number; error: string | null; events: any[]; tasks: any[] };
 
@@ -122,6 +124,7 @@ function WorkspaceView({ id }: { id?: string }) {
   const { data: pricing } = useApi<any>("/estimate");
   const [mobileTab, setMobileTab] = useState<WorkspaceTab>("chat");
   const [bottom, setBottom] = useState<"terminal" | "builds" | "tests" | "deploys" | "checkpoints">("tests");
+  const [visual,setVisual]=useState(false);
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -231,14 +234,17 @@ function WorkspaceView({ id }: { id?: string }) {
             onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
         </section>
         <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
-          <PreviewPanel key={project.id} hasFiles={hasFiles} preview={preview} revision={revision} onRefresh={reloadPreview} />
+          <PreviewPanel onEdit={canWrite && !busy && files.some((f:{path:string})=>/\.html?$/i.test(f.path)) ? ()=>setVisual(true):undefined} key={project.id} hasFiles={hasFiles} preview={preview} revision={revision} onRefresh={reloadPreview} />
         </section>
         <section className="workspace-logs" id="workspace-panel-logs" role="region" aria-label="Project logs">
           <BottomPanel tab={bottom} setTab={setBottom} data={data} onChanged={reload} canWrite={canWrite} toast={toast} />
         </section>
       </div>
 
-      <FileEditor projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); reloadPreview(); }} />
+      {visual && <Suspense fallback={<Spinner/>}><VisualStudio id={project.id} allFiles={files.map((f:{path:string})=>f.path)}
+        paths={files.map((f:{path:string})=>f.path).filter((p:string)=>/\.html?$/i.test(p))}
+        onClose={()=>setVisual(false)} onSaved={()=>{setVisual(false);reload();reloadPreview();toast("ok","Edit saved. Run checks before publishing.")}}/></Suspense>}
+      <FileEditor key={openFile??""} projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); reloadPreview(); }} />
       <PublishModal preset={publishTarget} open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
       <ConnectorsModal projectId={project.id} canAdmin={access === "admin"} open={connectorsOpen} onClose={() => setConnectorsOpen(false)}
         onUpdated={reload}
@@ -385,7 +391,7 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
         ))}
         {canPreview && !assistantPreview && previewCard()}
         {!messages.length && !hasFiles && !busy && !showPlan && <p className="workspace-chat-empty">Project messages and build updates will appear here.</p>}
-        {showPlan && <PlanCard data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
+        {showPlan && <PlanCard key={spec.id} data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
         {(job || busy) && <Progress job={job} />}
         {!busy && lastJob?.status === "failed" && lastJob.kind === "build" && canWrite && (
           <Card className="p-4">
@@ -465,11 +471,12 @@ function RePlan({ project, spec, pricing, onChanged, toast }: any) {
 function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast }: any) {
   const { spec, project } = data;
   const req = spec.requirements ?? {}; const arch = spec.architecture ?? {};
+  const [answers,answer]=useState<string[]>(()=> (req.clarifications??[]).map((c:any)=>c.answer??""));
   const [working, setWorking] = useState(false);
   const build = async () => {
     setWorking(true);
     try {
-      if (spec.status !== "approved") await api.post(`/projects/${project.id}/specs/${spec.id}/approve`);
+      if (spec.status !== "approved") await api.post(`/projects/${project.id}/specs/${spec.id}/approve`,{answers});
       await api.post(`/projects/${project.id}/build`, {}, { idempotent: true });
       onChanged();
     } catch (e) { toast("bad", (e as Error).message); } finally { setWorking(false); }
@@ -480,13 +487,17 @@ function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast }: 
       <p className="text-sm text-muted mt-2">{req.summary}</p>
       <div className="grid sm:grid-cols-2 gap-4 mt-4 text-[13px]">
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Pages</p><ul className="space-y-0.5">{(req.pages ?? []).map((p: any) => <li key={p.path}>{p.name} <span className="text-subtle font-mono">{p.path}</span></li>)}</ul></div>
-        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Key features</p><ul className="space-y-0.5">{(req.features ?? []).slice(0, 8).map((f: any) => <li key={f.name}>{f.name} <span className="text-subtle">· {f.priority}</span></li>)}</ul></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Key features</p><ul className="space-y-0.5">{(req.features ?? []).map((f: any) => <li key={f.name}>{f.name} <span className="text-subtle">· {f.priority}</span></li>)}</ul></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
       </div>
       {(req.clarifications ?? []).length > 0 && (
-        <div className="mt-4 space-y-2"><p className="text-subtle uppercase tracking-wider text-[11px]">Assumptions (tell me if any are wrong)</p>
-          {req.clarifications.map((c: any, i: number) => <p key={i} className="text-[13px]"><span className="text-white">{c.question}</span> <span className="text-muted">→ default: {c.defaultAssumption}</span></p>)}</div>
+        <div className="mt-4 space-y-2"><p className="text-subtle uppercase tracking-wider text-[11px]">Review assumptions before building</p>
+          {req.clarifications.map((c:any,i:number)=><label key={i} className="block text-sm">{c.question}
+            <span className="block text-muted">Default · {c.defaultAssumption}</span>
+            <input className="w-full bg-navy-950 border border-line rounded-lg px-3 py-2" placeholder="Override the default or leave blank" aria-label={c.question} value={answers[i]??""} maxLength={600}
+              disabled={!canWrite||working||busy||spec.status==="approved"} onChange={e=>answer(a=>a.map((v,j)=>i===j?e.target.value:v))}/>
+          </label>)}</div>
       )}
       <details className="mt-4 text-[13px]"><summary className="cursor-pointer text-cyan">Implementation tasks ({(arch.tasks ?? []).length}) and acceptance criteria</summary>
         <ol className="mt-2 space-y-1 list-decimal pl-5">{(arch.tasks ?? []).map((t: any) => <li key={t.seq}><span className="text-white">{t.title}</span> <span className="text-subtle">· {t.role}</span></li>)}</ol>
@@ -532,14 +543,14 @@ function Progress({ job }: { job: Job | null }) {
 
 /* ---------------------------------------------------------------- preview */
 
-function PreviewPanel({ hasFiles, preview, revision, onRefresh }: { hasFiles: boolean; preview: PreviewState; revision: string; onRefresh: () => void }) {
+function PreviewPanel({ hasFiles, preview, revision, onRefresh, onEdit }: { onEdit?:()=>void; hasFiles: boolean; preview: PreviewState; revision: string; onRefresh: () => void }) {
   const [vp, setVp] = useState<keyof typeof VIEWPORTS>("desktop");
   const url = preview.info?.url;
   const sandbox = preview.info?.sandboxPreview;
   return (
     <div className="h-full flex flex-col">
       <div className="h-11 shrink-0 flex items-center gap-1 px-3 border-b border-line">
-        <span className="text-[13px] font-medium mr-auto flex items-center gap-2">Live preview {url && <span className="size-1.5 rounded-full bg-ok" />}</span>
+        <span className="text-[13px] font-medium mr-auto flex items-center gap-2">{onEdit?<button className="kv-edit" onClick={onEdit}>Visual edit</button>:"Live preview"} {url && <span className="size-1.5 rounded-full bg-ok" />}</span>
         {([["desktop", Monitor], ["tablet", Tablet], ["mobile", Smartphone]] as const).map(([k, Icon]) => (
           <button key={k} onClick={() => setVp(k)} aria-label={`${k} viewport`} className={cx("p-1.5 rounded", vp === k ? "bg-navy-700 text-white" : "text-muted hover:text-white")}><Icon className="size-4" /></button>
         ))}
@@ -691,23 +702,24 @@ function CheckpointsTab({ data, canWrite, toast, onChanged }: any) {
 
 function FileEditor({ projectId, path, canWrite, onClose, onSaved }: any) {
   const [content, setContent] = useState<string | null>(null);
+  const [sha,setSha]=useState("");
   const [orig, setOrig] = useState("");
   const [saving, setSaving] = useState(false);
   const toast = useToast();
   useEffect(() => {
     if (!path) return; setContent(null);
-    api.get(`/projects/${projectId}/files/content?path=${encodeURIComponent(path)}`).then((f) => { setContent(f.content); setOrig(f.content); }).catch((e) => toast("bad", e.message));
+    api.get(`/projects/${projectId}/files/content?path=${encodeURIComponent(path)}`).then((f) => { setContent(f.content); setOrig(f.content);setSha(f.sha); }).catch((e) => toast("bad", e.message));
   }, [path, projectId, toast]);
   const readOnly = !canWrite || path === "kikoa.config.js";
   return (
     <Modal open={!!path} onClose={onClose} title={path ?? ""} wide>
       {content === null ? <Spinner /> : (
         <>
-          <textarea value={content} onChange={(e) => setContent(e.target.value)} readOnly={readOnly} spellCheck={false}
+          <textarea value={content} onChange={(e) => setContent(e.target.value)} readOnly={readOnly||saving} spellCheck={false}
             className="w-full h-[60vh] rounded-lg border border-line bg-navy-950 p-3 font-mono text-[12.5px] leading-relaxed text-white/90 focus:outline-none focus:border-blue" />
           <div className="flex justify-between items-center mt-3">
             <span className="text-[12px] text-subtle">{readOnly ? "Read only" : content !== orig ? "Unsaved changes" : "Saved"} · manual edits are free</span>
-            {!readOnly && <Button loading={saving} disabled={content === orig} onClick={async () => { setSaving(true); try { await api.put(`/projects/${projectId}/files`, { path, content }); setOrig(content); onSaved(); toast("ok", "File saved"); } catch (e) { toast("bad", (e as Error).message); } finally { setSaving(false); } }}>Save file</Button>}
+            {!readOnly && <Button loading={saving} disabled={!sha || content === orig} onClick={async () => { setSaving(true); try { await api.put(`/projects/${projectId}/files`, { path, content,expectedSha:sha }); setOrig(content); onSaved();onClose(); toast("ok", "File saved"); } catch (e) { toast("bad", (e as Error).message); } finally { setSaving(false); } }}>Save file</Button>}
           </div>
         </>
       )}
@@ -805,6 +817,9 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
 function ProjectSettings({ open, onClose, project, spec, access, onChanged, selectedRepo }: any) {
   const nav = useNavigate(); const toast = useToast();
   const [name, setName] = useState(project.name);
+  const [rules,setRules]=useState<string>(project.settings?.instructions??"");
+  const [previous,setPrevious]=useState<string>(rules);
+  useEffect(()=>{if(open){const value=project.settings?.instructions??"";setPrevious(value);setRules(value)}},[open,project.id]);
   const [repo, setRepo] = useState(project.settings?.github?.repo ?? `kikoa-${project.slug}`);
   useEffect(() => { if (open && selectedRepo) setRepo(selectedRepo); }, [open, selectedRepo]);
   const [confirmName, setConfirmName] = useState("");
@@ -821,6 +836,14 @@ function ProjectSettings({ open, onClose, project, spec, access, onChanged, sele
         {(orgs ?? []).length > 0 && access === "admin" && <section className="space-y-2"><Label hint="Business">Workspace</Label>
           <Select value={project.orgId ?? ""} onChange={(e) => act("org", () => api.patch(`/projects/${project.id}`, { orgId: e.target.value || null }), "Workspace updated")}>
             <option value="">Personal (only you)</option>{orgs!.map((o) => <option key={o.id} value={o.id}>{o.name} (shared)</option>)}</Select></section>}
+        <section className="space-y-2">
+          <Label hint="Shared with this project">Standing instructions</Label>
+          <Textarea aria-label="Standing instructions" rows={3} maxLength={2400} value={rules} readOnly={access!=="admin"} onChange={e=>setRules(e.target.value)} placeholder="Keep the brand colors, use TZS, preserve the checkout flow…"/>
+          <p className="text-[12px] text-muted">Sent to AI on future requests. Keep passwords and private information out.</p>
+          {access==="admin" && <Button variant="outline" disabled={!!busy || previous===rules.trim()} loading={busy==="rules"} onClick={()=>act("rules",async()=>{
+            await api.patch(`/projects/${project.id}/instructions`,{text:rules,previous});setPrevious(rules.trim());
+          },"Instructions saved")}>Save instructions</Button>}
+        </section>
         <section className="space-y-2"><Label hint="creates a new plan version (1 coin)">Revise the specification</Label>
           <Textarea rows={4} value={idea} onChange={(e) => setIdea(e.target.value)} />
           <Button variant="outline" disabled={access === "read" || idea.length < 20} loading={busy === "plan"} onClick={() => act("plan", () => api.post(`/projects/${project.id}/plan`, { idea }, { idempotent: true }), "Re-planning started")}>Generate new plan</Button></section>

@@ -1,0 +1,20 @@
+.kv-editor{font:14px/1.5 system-ui;color:#e0e6ff}
+.kv-editor p{margin:10px 0;color:#bac8e7;font-size:13px}
+.kv-editor p[role=alert]{color:#ffd499}
+.kv-grid{display:grid;grid-template-columns:1.4fr 1fr;gap:18px}
+.kv-editor :is(select,input,textarea){display:block;max-width:100%;background:#101831;color:white;border:1px solid #4c5a80;border-radius:10px;padding:8px;margin-top:4px}
+.kv-editor textarea{width:100%;font-size:16px}
+.kv-editor input{width:65px;height:40px;padding:3px}
+.kv-properties>div{display:flex;align-items:center;justify-content:space-between;margin:12px 0;gap:10px}
+.kv-properties button{padding:10px 14px;border:1px solid #6272a3;border-radius:12px}
+.kv-properties button:last-child{background:#5845dc;color:white}
+.kv-editor button{cursor:pointer}
+.kv-editor button:disabled{opacity:.5;cursor:default}
+.kv-canvas{background:#fafbff;color:#242554;border-radius:15px;padding:12px;overflow:auto;max-height:51vh;min-width:0}
+.kv-canvas button{display:block;line-height:1.3;padding:8px;text-align:left;overflow-wrap:anywhere;width:100%;border-radius:8px;margin:4px 0}
+.kv-canvas button[data-tag^=h]{font-weight:700;font-size:22px}
+.kv-canvas button[data-tag=button]{background:#262653;color:white;text-align:center}
+.kv-canvas button[aria-pressed=true]{outline:2px solid #7956ff;outline-offset:1px}
+@media(max-width:640px){.kv-grid{grid-template-columns:minmax(0,1fr);gap:12px}.kv-canvas{max-height:26vh}}
+.kv-layout{background:#0b142b;border:1px solid #425175;border-radius:12px;margin-bottom:12px;padding:10px;overflow:hidden}
+.kv-layout summary{cursor:pointer;color:#b6dfff;font-size:13px}

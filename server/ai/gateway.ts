@@ -1,3 +1,4 @@
+import { chooseModel } from "./policy.ts";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { GoogleGenAI } from "@google/genai";
@@ -21,7 +22,7 @@ let gemini: GoogleGenAI | null = null;
 export interface AiCall extends AiMedia {
   route: RouteKey; agentRole: string; system: string; prompt: string;
   ctx: { jobId?: string; projectId?: string; userId?: string; chargeable?: boolean };
-  cacheable?: boolean;
+  cacheable?: boolean; shortAnswer?: boolean;
 }
 
 export interface AiResult { text: string; inputTokens: number; outputTokens: number; model: string; provider: string; cacheHit: boolean }
@@ -69,11 +70,9 @@ async function invoke(route: ModelRoute, call: AiCall, timeoutMs: number): Promi
 }
 
 export async function runAi(call: AiCall): Promise<AiResult> {
-  const routing = await getSetting("ai.routing");
-  const limits = await getSetting("ai.limits");
-  const costs = await getSetting("ai.costs");
-  const route = routing[call.route];
-  const cacheKey = sha256(JSON.stringify([route.provider, route.model, call.system, call.prompt, []]));
+  const [routing,limits,costs] = await Promise.all([getSetting("ai.routing"),getSetting("ai.limits"),getSetting("ai.costs")]);
+  const route = chooseModel(call,routing,costs);
+  const cacheKey = sha256(JSON.stringify([call.ctx.userId,call.ctx.projectId,call.route,route.provider,route.model,route.maxOutputTokens,call.system,call.prompt]));
   const cache = call.cacheable !== false && !call.images?.length && !call.documents?.length ? getStore("kikoa-ai-cache") : null;
   if (cache) {
     const hit = await cache.get(cacheKey, { type: "json" }).catch(() => null) as any;

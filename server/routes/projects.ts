@@ -238,6 +238,20 @@ projectRoutes.get("/projects/:id", async (c) => {
   return ok(c, data);
 });
 
+projectRoutes.patch("/projects/:id/instructions", async c=>{
+  const u=userOf(c);
+  const input=await body(c,z.object({previous:z.string().max(2400),text:z.string().trim().max(2400)}));
+  await asUser(u.id,async tx=>{
+    const {project}=await projectFor(tx,u.id,c.req.param("id"),"admin");
+    const [written]=await tx.update(projects).set({
+      settings:sql`jsonb_set(coalesce(${projects.settings},'{}'::jsonb),'{instructions}',to_jsonb(${input.text}::text),true)`,
+      updatedAt:new Date()
+    }).where(and(eq(projects.id,project.id),sql`coalesce(${projects.settings}->>'instructions','')=${input.previous}`)).returning({id:projects.id});
+    if(!written)throw conflict("Instructions have changed. Reload the project before saving.");
+  });
+  return ok(c,{saved:true});
+});
+
 projectRoutes.patch("/projects/:id", async (c) => {
   const u = userOf(c);
   const input = await body(c, z.object({ name: z.string().trim().min(2).max(80).optional(), description: z.string().max(500).optional(), orgId: z.string().uuid().nullable().optional() }));
@@ -286,12 +300,22 @@ projectRoutes.post("/projects/:id/plan", rateLimit("ai", 20, 60_000), async (c) 
 
 projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
   const u = userOf(c);
+  const input = c.req.header("content-type")?.includes("application/json")
+    ? await body(c,z.object({answers:z.array(z.string().trim().max(600)).max(50).optional()})) : {};
   const spec = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    const [s] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.id, c.req.param("specId")), eq(projectSpecs.projectId, project.id)));
-    if (!s || !s.architecture) throw bad("This plan is not ready yet.");
+    await tx.execute(sql`select id from projects where id=${project.id} for update`);
+    const [s] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId,project.id)).orderBy(desc(projectSpecs.version)).limit(1).for("update");
+    if (!s || !s.architecture || s.id!==c.req.param("specId") || s.status==="superseded") throw conflict("Reload the latest plan before building.");
+    const questions=s.requirements?.clarifications??[];
+    if(input.answers && (input.answers.length!==questions.length || input.answers.join("").length>6000)) throw bad("Review the questions or shorten your answers.");
+    const requirements=input.answers?.length ? {...s.requirements,clarifications:questions.map((q:any,i:number)=>({...q,answer:input.answers![i]||q.defaultAssumption}))}:s.requirements;
+    if(s.status==="approved"){
+      if(input.answers?.some((a,i)=>a && a!==questions[i].answer))throw conflict("Already approved. Refresh to see the saved answers.");
+      return s;
+    }
     await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved")));
-    const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date() }).where(eq(projectSpecs.id, s.id)).returning();
+    const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date(), requirements }).where(eq(projectSpecs.id, s.id)).returning();
     return a;
   });
   return ok(c, spec);
@@ -433,12 +457,27 @@ projectRoutes.get("/projects/:id/files/content", async (c) => {
 
 projectRoutes.put("/projects/:id/files", async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ path: z.string().min(1).max(200), content: z.string().max(400_000) }));
+  const input = await body(c, z.object({ path: z.string().min(1).max(200), content: z.string().max(400_000), expectedSha:z.string().regex(/^[a-f0-9]{64}$/).optional() }));
   const limits = await getSetting("ai.limits");
   const res = await asUser(u.id, async (tx) => {
-    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
+    const { project,level } = await projectFor(tx, u.id, c.req.param("id"), "write");
     if (normalizePath(input.path) === RESERVED_CONFIG) throw bad("kikoa.config.js is managed by KIKOA.");
-    const r = await applyOps(tx, project.id, [{ op: "write", path: input.path, content: input.content }], { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes });
+    const path=normalizePath(input.path);
+    await tx.execute(sql`select id from projects where id=${project.id} for update`);
+    const active=await tx.select({id:jobRuns.id}).from(jobRuns).where(and(eq(jobRuns.projectId,project.id),inArray(jobRuns.status,["queued","running"]))).limit(1);
+    if(active.length)throw conflict("Wait for the current job before saving.");
+    const [file]=await tx.select().from(projectFiles).where(and(eq(projectFiles.projectId,project.id),eq(projectFiles.path,path))).for("update");
+    if(input.expectedSha){
+      const visible=level==="admin"?file?.content:templateFileContent(await filesMap(tx,project.id),path,level);
+      if(!file || visible===undefined || createHash("sha256").update(visible).digest("hex")!==input.expectedSha)
+        throw conflict("This file has changed. Reload it before editing.");
+      await createCheckpoint(tx,project.id,"Before editing "+path);
+    }
+    const r = await applyOps(tx, project.id, [{ op: "write", path, content: input.content }], { maxFiles: limits.maxFilesPerProject, maxBytes: limits.maxProjectBytes },{requireAll:true});
+    if(input.expectedSha){
+      await createCheckpoint(tx,project.id,"Edited "+path);
+      await tx.update(projects).set({status:"ready_for_review",statusDetail:null}).where(eq(projects.id,project.id));
+    }
     return r;
   });
   return ok(c, res);
