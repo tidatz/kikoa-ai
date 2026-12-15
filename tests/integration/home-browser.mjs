@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {chromium} from "playwright-core";
 
-for(const width of [360,1280])test("homepage preserves a guest prompt at width "+width,async()=>{
+for(const width of [360,1280])test("gallery opens each preview and preserves a guest prompt at width "+width,async()=>{
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
   try{
     const page=await browser.newPage({viewport:{width,height:850}});
@@ -33,6 +33,16 @@ for(const width of [360,1280])test("homepage preserves a guest prompt at width "
     await page.getByText("Try again",{exact:true}).click();
     await page.getByText(/first build use up to 4/).waitFor();
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    await page.locator(".k-template").first().waitFor();
+    assert.equal(await page.locator(".k-showcase").count(),7);
+    for(const card of await page.locator(".k-showcase").all()){
+      const box=card.locator(".k-thumb");
+      await box.scrollIntoViewIfNeeded();
+      const rect=await box.boundingBox();
+      await page.mouse.click(rect.x+rect.width/2,rect.y+rect.height/2);
+      await page.locator("dialog[open] iframe").waitFor();
+      await page.locator("dialog[open] .k-close").click();
+    }
     await page.getByLabel("Send first prompt").click();
     await page.getByText("Create an account to build your project.").waitFor();
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem("kikoa.entry.v1")).idea),text);

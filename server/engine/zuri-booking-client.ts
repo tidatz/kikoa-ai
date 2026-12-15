@@ -146,6 +146,7 @@ export function mountBookingForm(doc, config, environment = globalThis) {
 }
 
 if (typeof document !== "undefined") {
+  document.querySelector("#explore")?.addEventListener("click",()=>{const target=document.querySelector("#browse");target.focus({preventScroll:true});target.scrollIntoView({block:"start"});});
   mountBookingForm(document, { url: SUPABASE_URL, key: SUPABASE_ANON_KEY });
 }
 `;

@@ -100,6 +100,20 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
     status: noViewport.length || !hasResponsive ? "warning" : "passed",
     detail: noViewport.length ? `No viewport meta tag in: ${noViewport.join(", ")}` : hasResponsive ? "Viewport meta and responsive CSS present. Visual checks on real devices are still recommended." : "No media queries or fluid layout rules found." });
 
+  // Advisory only. Source markup cannot establish the appearance of a rendered SPA.
+  const review = html.flatMap(path => {
+    const markup = files[path].replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+    const issues:string[]=[];
+    if (/<img\b/i.test(markup) && (markup.match(/<img\b[^>]*>/gi) ?? []).some(tag=>! /\salt\s*=/i.test(tag))) issues.push("image missing alt attribute");
+    if (/<a\b[^>]*\shref\s*=\s*["']#?["']/i.test(markup)) issues.push("verify empty link targets");
+    if (/\blorem ipsum\b|\bplacehold(?:er)?\.(?:co|com)\b/i.test(markup)) issues.push("replace placeholder content");
+    if (/<main\b/i.test(markup) && /<(section|article)\b/i.test(markup) && !/<h1\b/i.test(markup)) issues.push("review heading hierarchy");
+    return issues.length ? [{path, detail:path+" — "+issues.join(", ")}] : [];
+  });
+  if (html.length) checks.push({id:"presentation",name:"Content and visual markup review",critical:false,
+    status:review.length?"warning":"passed",files:review.map(r=>r.path),
+    detail:review.length?review.map(r=>r.detail).join(". ").slice(0,900):"No obvious markup issues detected. Inspect the rendered layout separately."});
+
   const sec: string[] = [];
   const bootstrapCodes = templateBootstrapCodes(files);
   for (const p of paths) {

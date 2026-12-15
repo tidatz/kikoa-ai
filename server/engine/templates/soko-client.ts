@@ -1,4 +1,5 @@
 export const SOKO_CLIENT = String.raw`import { createTemplateApp, requestId, clearRequestId } from "./template-core.js";
+document.querySelector("#explore")?.addEventListener("click",()=>{const target=document.querySelector("#browse");target.focus({preventScroll:true});target.scrollIntoView({block:"start"});});
 const byId = id => document.getElementById(id);
 const money = value => "TSh " + Number(value).toLocaleString("en-TZ");
 const node = (tag, text) => { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
