@@ -547,6 +547,18 @@ function PreviewPanel({ hasFiles, preview, revision, onRefresh, onEdit }: { onEd
   const [vp, setVp] = useState<keyof typeof VIEWPORTS>("desktop");
   const url = preview.info?.url;
   const sandbox = preview.info?.sandboxPreview;
+  const frame=useRef<HTMLIFrameElement>(null);
+  const [flags,report]=useState<number|null>(null);
+  useEffect(()=>{
+    report(null);
+    const observe=(event:MessageEvent)=>{
+      if(!frame.current||event.source!==frame.current.contentWindow||event.origin!=="null")return;
+      const msg=event.data;
+      if(msg?.type==="kikoa.preview.v1"&&Number.isInteger(msg.flags)&&msg.flags>=0&&msg.flags<16)report(msg.flags);
+    };
+    window.addEventListener("message",observe);
+    return ()=>window.removeEventListener("message",observe);
+  },[url,revision]);
   return (
     <div className="h-full flex flex-col">
       <div className="h-11 shrink-0 flex items-center gap-1 px-3 border-b border-line">
@@ -561,10 +573,13 @@ function PreviewPanel({ hasFiles, preview, revision, onRefresh, onEdit }: { onEd
         {!hasFiles ? <div className="self-center text-center text-sm text-muted px-6">The preview appears once the first build writes files.</div> :
           preview.error ? <div className="self-center p-3"><Notice tone="bad">{preview.error}</Notice><Button className="mt-2" variant="outline" onClick={onRefresh}>Retry preview</Button></div> :
           !url ? <Spinner label={preview.loading ? "Opening project preview…" : "Loading preview…"} /> : (
-            <iframe key={`${url}-${revision}`} src={url} title="Project preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"
+            <iframe ref={frame} key={`${url}-${revision}`} src={url} title="Project preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"
               className="h-full bg-white rounded-md border border-line transition-all" style={{ width: VIEWPORTS[vp], maxWidth: "100%" }} />
           )}
       </div>
+      {flags!==null&&<p role="status" className="px-3 py-1 text-xs text-muted">
+        {flags===0?"Preview loaded · Test the main actions.":"Check preview · "+["script or asset error","horizontal overflow","empty page","unlabelled controls"].filter((_,i)=>flags&(1<<i)).join(" · ")}
+      </p>}
       {sandbox?.url && new Date(sandbox.expiresAt) > new Date() && <p className="text-[12px] px-3 py-1.5 border-t border-line">Sandbox dev server: <a href={`https://${sandbox.url.replace(/^https?:\/\//, "")}`} target="_blank" rel="noopener" className="text-cyan">open</a> · expires {ago(sandbox.expiresAt)}</p>}
     </div>
   );

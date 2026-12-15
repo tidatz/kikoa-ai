@@ -1,3 +1,4 @@
+import {deskClient,deskHtml,deskSql} from "./zuri-desk.ts";
 import { starterSource } from "../../src/lib/starter-source.ts";
 import { ZURI_BOOKING_SQL } from "./zuri-booking-sql.ts";
 import { ZURI_BOOKING_CLIENT } from "./zuri-booking-client.ts";
@@ -24,11 +25,12 @@ const requestForm = `<section aria-labelledby="rooms-title"><h2 id="rooms-title"
 <noscript><p>Enable JavaScript to send a booking request.</p></noscript></section>`;
 
 /** No credentials are embedded here. KIKOA supplies environment-scoped public config. */
-export function zuriBookingFiles(): Record<string, string> {
+export function zuriBookingFiles(ownerEmail?:string): Record<string, string> {
   const html = starterSource("zuri")
-    .replace(/<section>[\s\S]*?<\/section>/, requestForm)
+    .replace(/<section>[\s\S]*?<\/section>/, requestForm+(ownerEmail?deskHtml:""))
     .replace(/<script>[\s\S]*?<\/script>/g, "")
     .replace("</style>", `
+#desk{margin-top:24px;overflow-wrap:anywhere}#desk summary{cursor:pointer;padding:14px 0;border-top:1px solid #14393233;font-weight:650}
 fieldset{border:0;padding:0;margin:0;width:100%;display:flex;flex-wrap:wrap;align-items:end;gap:12px}
 fieldset label{flex:1 1 140px;min-width:0}fieldset .contact{flex-basis:230px}
 fieldset input,fieldset select{width:100%;min-height:44px}button{min-height:44px}
@@ -37,5 +39,6 @@ button:disabled{cursor:not-allowed;opacity:.6}#booking-status{min-height:1.5em;o
 @media(max-width:540px){fieldset label,fieldset .contact,fieldset button{flex-basis:100%;width:100%}.list article{align-items:start;flex-direction:column}}
 </style>`)
     .replace("</body>", '<script type="module" src="./booking.js"></script></body>');
+  if(ownerEmail)return {"index.html":html,"booking.js":ZURI_BOOKING_CLIENT+deskClient,[ZURI_MIGRATION]:ZURI_BOOKING_SQL.replace("notify pgrst",()=>deskSql(ownerEmail)+"\nnotify pgrst")};
   return { "index.html": html, "booking.js": ZURI_BOOKING_CLIENT, [ZURI_MIGRATION]: ZURI_BOOKING_SQL };
 }

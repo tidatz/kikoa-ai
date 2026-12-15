@@ -191,5 +191,6 @@ export function summarize(checks: Check[]) {
   const passed = checks.filter((c) => c.status === "passed").length;
   const skipped = checks.filter((c) => c.status === "skipped").length;
   const browserSkipped = checks.some(c => c.id === "browser_e2e" && c.status === "skipped");
-  return { status, failedCritical, summary: `${passed}/${checks.length - skipped} checks run passed${failedCritical.length ? `, ${failedCritical.length} critical failing` : ""}.${browserSkipped ? " Browser workflows not tested." : skipped ? ` ${skipped} skipped.` : ""}` };
+  const manual=checks.filter(c=>c.id.startsWith("acceptance_")&&c.status==="skipped").length;
+  return { status, failedCritical, summary: `${passed}/${checks.length - skipped} checks run passed${failedCritical.length ? `, ${failedCritical.length} critical failing` : ""}.${browserSkipped ? ` Browser workflows not tested.${manual?' '+manual+' requirements await review.':''}` : skipped ? ` ${skipped} skipped.` : ""}` };
 }

@@ -1,5 +1,5 @@
 import {useState} from "react";
-import {component,workflows,type Format,type Workflow} from "../lib/workflows";
+import {workflowId,component,workflows,type Format,type Workflow} from "../lib/workflows";
 import {Modal} from "./ui";
 import {Download,ArrowUpRight} from "lucide-react";
 function Sample({w,sw,use}:{w:Workflow;sw:boolean;use:()=>void}){
@@ -30,7 +30,7 @@ function Sample({w,sw,use}:{w:Workflow;sw:boolean;use:()=>void}){
     <p>{sw?"Pakua component ya kuanzia. Inahitaji project ya framework husika. Haina database.":"Download a starter component for an existing framework project. In-memory data only."}</p>
     <div className="kw-row"><select aria-label="Framework" value={fmt} onChange={e=>format(e.target.value as Format)}><option>React</option><option>Next.js</option><option>Expo</option></select>
     <button onClick={download}><Download size={16}/> {filename}</button></div>
-    <button onClick={use}>{sw?"Weka wazo kwenye prompt":"Use as project brief"} <ArrowUpRight size={16}/></button>
+    <button onClick={use}>{sw?"Tumia template":"Use template"} <ArrowUpRight size={16}/></button>
   </div>
 }
 export default function WorkflowGallery({sw,choose,search}:{sw:boolean;choose:(idea:string)=>void;search:string}){
@@ -39,8 +39,8 @@ export default function WorkflowGallery({sw,choose,search}:{sw:boolean;choose:(i
   if(!items.length)return null;
   return <section className="kw-section">
     <h2>{sw?"Jaribu kazi moja":"Try a workflow"}</h2>
-    <p>{sw?"Mifano yenye code ya React, Next.js na Expo":"Interactive examples with React, Next.js and Expo source"}</p>
+    <p>{sw?"Nakili mfumo wa rekodi. Database inategemea kifurushi chako.":"Copy a record tracker to your projects. Database storage depends on your plan."}</p>
     <div className="kw-list">{items.map(x=><button key={x[0]} onClick={()=>open(x)}><strong>{x[0]} <ArrowUpRight size={16}/></strong><span>{x[3]} → {x[5]}</span></button>)}</div>
-    {w&&<Modal open title={w[0]} onClose={()=>open(undefined)}><Sample w={w} sw={sw} use={()=>{choose(w[6]);open(undefined)}}/></Modal>}
+    {w&&<Modal open title={w[0]} onClose={()=>open(undefined)}><Sample w={w} sw={sw} use={()=>{choose(workflowId(w));open(undefined)}}/></Modal>}
   </section>
 }

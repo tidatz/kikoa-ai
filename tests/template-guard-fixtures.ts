@@ -1,3 +1,5 @@
+import {workflows} from "../src/lib/workflows.ts";
+import {recordsBlueprint} from "../server/engine/templates/records.ts";
 import { ENTRY_TEMPLATES } from "../src/lib/entry-templates.ts";
 import { starterBlueprint } from "../server/engine/starter-blueprint.ts";
 import { templateMigrationManifest } from "../server/infra/template-publishing.ts";
@@ -8,7 +10,7 @@ import { createTemplateRuntimeReceipt, type TemplateRuntimeReceipt, type Templat
 export const clock = Date.parse("2026-12-08T05:00:00Z");
 export const metadata = { id: "function-fixture", slug: "payline", status: "ACTIVE", version: 7, verify_jwt: false, ezbr_sha256: "f".repeat(64) };
 export function fixture(id: FullStackTemplateId = "payline", environment: DbEnvironment = "production") {
-  const blueprint = starterBlueprint(ENTRY_TEMPLATES.find(template => template.id === id)!, ["database"], "owner@example.test");
+  const blueprint = id==="records"?recordsBlueprint(workflows[0],["database"]):starterBlueprint(ENTRY_TEMPLATES.find(template => template.id === id)!, ["database"], "owner@example.test");
   const project = { id: "project-a", settings: blueprint.settings };
   const db = (env: DbEnvironment, ref: string): VerifiedBrowserDbRow => ({
     id: "db-" + env, projectId: project.id, provider: "supabase", environment: env, status: "active", externalRef: ref,
