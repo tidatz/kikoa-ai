@@ -27,6 +27,7 @@ export const supabase = {
   getProject: (userId: string, ref: string) => sb(userId, `/projects/${ref}`),
   apiKeys: (userId: string, ref: string) => sb(userId, `/projects/${ref}/api-keys`),
   query: (userId: string, ref: string, query: string) => sb(userId, `/projects/${ref}/database/query`, { method: "POST", body: JSON.stringify({ query }) }),
+  queryReadOnly: (userId: string, ref: string, query: string) => sb(userId, `/projects/${ref}/database/query`, { method: "POST", body: JSON.stringify({ query, read_only: true }) }),
   backups: (userId: string, ref: string) => sb(userId, `/projects/${ref}/database/backups`),
   health: (userId: string, ref: string) => sb(userId, `/projects/${ref}/health?services=db&services=rest&services=auth`),
 };

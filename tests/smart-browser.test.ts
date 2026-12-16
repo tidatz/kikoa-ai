@@ -57,15 +57,9 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
       assert.equal(await p.locator(".kw-list button").count(),13);
       for(const btn of await p.locator(".kw-list button").all()){
         await btn.click();
-        const demo=p.locator(".kw-sample");
-        await demo.locator("form input").first().fill("Test");
-        await demo.locator("form input").last().fill("15000");
-        await demo.locator("form button").click();
-        const stage=demo.locator('select[aria-label="Status"]');
-        await stage.selectOption("1");
-        assert.equal(await stage.inputValue(),"1");
-        await demo.locator('input[aria-label="Search records"]').fill("other");
-        assert.equal(await stage.count(),0);
+        const system=p.locator(".kw-sample");
+        await system.getByRole("link",{name:"Angalia vifurushi vyenye database"}).waitFor();
+        assert.equal(await system.locator("form, iframe, input, textarea").count(),0);
         await p.getByRole("button",{name:"Close",exact:true}).click();
       }
     }

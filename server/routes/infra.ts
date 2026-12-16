@@ -20,6 +20,7 @@ import { checkTemplateRuntimeDeployment, reviewTemplateRuntimeDeployment } from 
 import { prepareMigrationPlan } from "../infra/migration-guard.ts";
 import { DEPLOY_PROVIDERS, availableProfiles, TECH_PROFILES } from "../engine/registry.ts";
 import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../infra/deploy.ts";
+import { ZURI_SCHEMA_CHECK, zuriSchemaResult } from "../infra/zuri-readiness.ts";
 import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
 import { verifyDatabase } from "../worker.ts";
 import {
@@ -198,6 +199,24 @@ infraRoutes.get("/databases", async (c) => {
     status: databases.status, externalRef: databases.externalRef, region: databases.region, apiUrl: databases.apiUrl, verifiedAt: databases.verifiedAt, lastError: databases.lastError, createdAt: databases.createdAt,
   }).from(databases).innerJoin(projects, eq(projects.id, databases.projectId)).orderBy(desc(databases.createdAt)));
   return ok(c, list);
+});
+
+// An explicit check, not part of page loads. Only queries the assigned development database.
+infraRoutes.get("/projects/:id/zuri-development-readiness", rateLimit("zuri-dev-readiness", 10, 60_000), async c => {
+  const u = userOf(c);
+  const { project, files } = await asUser(u.id, async tx => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"), "admin");
+    return { project, files: await filesMap(tx, project.id) };
+  });
+  const ctx = await projectBookingContext(project.id, files);
+  if (ctx.contracts.length !== 1 || ctx.contracts[0].id !== "zuri")
+    throw bad("This verification is only for the Zuri booking system.");
+  const ready = await checkedProjectDatabase(project.id, files, "development");
+  if (!ready.binding || !ready.config || ready.error) {
+    return ok(c, { ...zuriSchemaResult(null), stage: "configuration", detail: ready.error ?? "Connect a dedicated development database first." });
+  }
+  const rows = await supabase.queryReadOnly(u.id, ready.binding.projectRef, ZURI_SCHEMA_CHECK);
+  return ok(c, { ...zuriSchemaResult(rows), stage: "schema" });
 });
 
 infraRoutes.get("/supabase/organizations", async (c) => {

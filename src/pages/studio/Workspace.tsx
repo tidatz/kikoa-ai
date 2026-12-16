@@ -16,6 +16,7 @@ import AttachmentPicker, { uploadBuilderAttachments, type BuilderAttachment, typ
 import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
 
 import "./Workspace.css";
+import { RuntimeGuide } from "./RuntimeGuide";
 
 
 
@@ -181,6 +182,12 @@ function WorkspaceView({ id }: { id?: string }) {
   const statusLine = checkpoint != null ? `Checkpoint #${checkpoint}` : busy ? "Working…" : hasFiles ? "Files saved" : "No files yet";
   const homePath = files.some((f: {path: string}) => f.path === "index.html");
   const previewLabel = homePath ? "Homepage" : "Project preview";
+  const zuri = project.settings?.starter?.id === "zuri" || spec?.brief?.entryTemplate === "zuri";
+  const hasBackend = zuri || project.techProfile === "static-supabase" || spec?.architecture?.database?.required === true;
+  const development = data.databases?.find((db: any) => db.environment === "development");
+  const runtimeRevision = `${versions?.[0]?.id ?? ""}:${development?.id ?? ""}:${development?.status ?? ""}`;
+  let sw = false;
+  try { sw = localStorage.getItem("kikoa.language") === "sw"; } catch { /* use default */ }
 
   function onTabKey(e: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next = index;
@@ -234,6 +241,8 @@ function WorkspaceView({ id }: { id?: string }) {
             onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
         </section>
         <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
+          {hasFiles && hasBackend && <RuntimeGuide key={project.id} projectId={project.id} isZuri={zuri} canAdmin={access === "admin"}
+            revision={runtimeRevision} backendStatus={development?.status} sw={sw} onVerified={reloadPreview} />}
           <PreviewPanel onEdit={canWrite && !busy && files.some((f:{path:string})=>/\.html?$/i.test(f.path)) ? ()=>setVisual(true):undefined} key={project.id} hasFiles={hasFiles} preview={preview} revision={revision} onRefresh={reloadPreview} />
         </section>
         <section className="workspace-logs" id="workspace-panel-logs" role="region" aria-label="Project logs">
