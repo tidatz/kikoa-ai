@@ -7,7 +7,7 @@ const palm=(x:number,y:number,scale:number|string)=>`<g transform="translate(${x
 <path d="M0 0Q-65 90 -42 327L-65 327Q-79 109 -4 0"/>
 ${[-135,-99,-63,-29,6,42,80].map((a,i)=>`<path transform="rotate(${a}) scale(${i%2?.78:1})" d="M0 0 Q94 -96 168 10Q133 -13 109 -13L98 -32L102 -12L76 -13L60 -30L67 -14L42 -12L34 -22L38 -10Z"/>`).join("")}</g>`;
 
-function coast(){
+export function coast(){
  return scene(`<defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#79c9cf"/><stop offset="1" stop-color="#ffdfad"/></linearGradient>
  <linearGradient id="lagoon" x2="0" y2="1"><stop stop-color="#198494"/><stop offset="1" stop-color="#93e2cb"/></linearGradient></defs>
  <path fill="url(#sky)" d="M0 0h640v267H0z"/><circle cx="401" cy="162" r="70" fill="#fff1bd"/>

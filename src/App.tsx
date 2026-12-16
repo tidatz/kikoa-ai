@@ -9,6 +9,7 @@ import StudioShell from "./components/StudioShell";
 
 const Landing = lazy(() => import("./pages/Landing"));
 const BuildEntry = lazy(() => import("./pages/BuildEntry"));
+const ZuriTrial = lazy(() => import("./pages/ZuriTrial"));
 const Workspace = lazy(() => import("./pages/studio/Workspace"));
 const Domains = lazy(() => import("./pages/studio/Domains"));
 const Databases = lazy(() => import("./pages/studio/Databases"));
@@ -33,6 +34,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Landing />} />
           <Route path="/build" element={<BuildEntry />} />
+          <Route path="/examples/zuri" element={<ZuriTrial />} />
           <Route path="/pricing" element={<Pricing />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
