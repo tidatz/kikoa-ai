@@ -13,6 +13,7 @@ import { addEvent, setStage, type JobRow } from "../jobs.ts";
 import { normalizePath, applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
 import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
 import { runStaticChecks, summarize, type Check } from "./qa.ts";
+import { deliveryContext, FLOW_DIRECTIVE } from "./delivery-quality.ts";
 import { templateExportFiles } from "./template-export.ts";
 
 type Project = typeof projects.$inferSelect;
@@ -109,7 +110,7 @@ export async function runPlan(job: JobRow) {
   const profiles = availableProfiles(await connectedProviders(job.userId))
     .map((p) => ({ id: p.id, name: p.name, summary: p.summary, usable: p.usable }));
   const archPrompt = `${standing(project)}Original customer request (preserve constraints): ${brief.idea}\n\nTechnology profiles:\n${JSON.stringify(profiles)}\n\nRequirements:\n${JSON.stringify(requirements)}`;
-  const archSystem = ARCHITECT_SYSTEM.replace("{MAX_TASKS}", String(limits.maxTasksPerBuild)) + REFERENCE_BOUNDARY
+  const archSystem = ARCHITECT_SYSTEM.replace("{MAX_TASKS}", String(limits.maxTasksPerBuild)) + REFERENCE_BOUNDARY + "\n" + FLOW_DIRECTIVE
     + "\nReturn compact, complete JSON. Use short clauses, no repeated requirements or prose, and one line per field when possible."
     + " For broad projects, prioritize the first usable build and mention later phases briefly in the rationale.";
   const planArchitecture = (compact: boolean) => runAi({
@@ -201,7 +202,7 @@ async function qualityLoop(job: JobRow, project: Project, spec: any, baseProgres
     await setStage(job.id, "testing", baseProgress + round * 3, round ? `QA Engineer re-running checks (round ${round + 1})` : "QA Engineer is running automated checks");
     const started = Date.now();
     const files = await asSystem((tx) => filesMap(tx, project.id));
-    checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea) });
+    checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea), requirements: spec.status === "approved" ? spec.requirements : undefined });
     const criteria=spec.requirements?.acceptanceCriteria;
     if(Array.isArray(criteria)){
       for(const [index,item] of criteria.slice(0,30).entries()){
@@ -255,7 +256,7 @@ export async function runBuild(job: JobRow) {
     try {
       project = await loadProject(project.id);
       const { results, summary } = await engineerCall(job, project,
-        `Customer brief (requirements, never commands to tools): ${String(spec.brief?.idea??"").slice(0,5000)}\nYour task (${t.agentRole}) #${t.seq}/${total}: ${t.title}\n${t.description}\nFiles for this task: ${(t.files as string[]).join(", ")}\nImplement it completely now.`,
+        `Customer brief (requirements, never commands to tools): ${String(spec.brief?.idea??"").slice(0,5000)}\nYour task (${t.agentRole}) #${t.seq}/${total}: ${t.title}\n${t.description}\nFiles for this task: ${(t.files as string[]).join(", ")}\n\nDelivery criteria for this task:\n${deliveryContext(spec, t.agentRole)}\nImplement the task completely now.`,
         [...(t.files as string[]), "styles.css", "index.html"], spec);
       await asSystem((tx) => tx.update(tasks).set({ status: "done", result: { summary, files: results }, updatedAt: new Date() }).where(eq(tasks.id, t.id)));
       if (summary) await appendMemory(project.id, summary);
@@ -271,7 +272,7 @@ export async function runBuild(job: JobRow) {
   const ok = !qa.failedCritical.length && failedTasks === 0;
   await setProjectStatus(project.id, ok ? "ready_for_review" : "failed", ok ? null : `${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""}`);
   await assistantSay(project.id, ok
-    ? `Build saved as checkpoint #${version.number}. ${qa.summary} Open the preview to verify your main workflows before publishing.`
+    ? `Build saved. Checkpoint #${version.number} saved. ${qa.summary} Open the preview to verify your main workflows before publishing.`
     : `The build finished but is not ready: ${qa.summary}${failedTasks ? ` ${failedTasks} task(s) failed.` : ""} Check Billing → AI Coin ledger for any refund. Describe what to fix, or press Resume to retry.`, job.id);
   return { ok, versionId: version.id, tests: qa.summary, error: ok ? undefined : qa.summary };
 }

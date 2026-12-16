@@ -1,4 +1,5 @@
 import * as acorn from "acorn";
+import { backendSourceCheck, requiresPersistence } from "./backend-source-check.ts";
 import { RESERVED_CONFIG } from "./registry.ts";
 import { templateBootstrapCodes } from "./template-export.ts";
 import { isPublicProjectFile } from "../infra/public-project-files.ts";
@@ -39,7 +40,7 @@ function resolveRef(from: string, ref: string) {
 /**
  * Deterministic quality checks — no AI tokens are spent. Generated code is parsed, never executed.
  */
-export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[] }): Check[] {
+export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[]; requirements?: Parameters<typeof backendSourceCheck>[3] }): Check[] {
   const checks: Check[] = [];
   const paths = Object.keys(files);
   const html = paths.filter((p) => p.endsWith(".html"));
@@ -143,6 +144,11 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
   }
 
   if (opts.profile === "static-supabase") {
+    const entryPages = [...new Set(["index.html", ...(opts.requiredPages ?? []).flatMap(page => page.path ? [normalizePage(page.path)] : [])])].filter(path => html.includes(path));
+    const wiring = backendSourceCheck(files, entryPages, resolveRef, opts.requirements);
+    if (wiring) checks.push({ id: "backend_wiring", name: "Approved workflow has backend wiring in linked source", critical: true,
+      status: wiring.missing.length ? "failed" : "passed", files: wiring.files,
+      detail: wiring.missing.join(" ") || "Config and relevant backend calls found in linked code. Sign-in, saved records and permissions still require browser verification." });
     const migrations = paths.filter((p) => p.startsWith("supabase/migrations/") && p.endsWith(".sql"));
     const sqlAll = migrations.map((p) => files[p]).join("\n");
     const tables = [...sqlAll.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_][a-z0-9_]*)"?/gi)].map((m) => m[1]);
@@ -162,9 +168,10 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
         status: missing.length ? "failed" : "passed", files: [...migrations, ...client],
         detail: missing.join("\n") || "Static signals present. Verify with separate users before publishing." });
     }
+    const missingTables = requiresPersistence(opts.requirements) && !tables.length;
     checks.push({ id: "sql_rls", name: "SQL contains RLS declarations and access policies", critical: true,
-      status: !migrations.length ? "failed" : issues.length ? "failed" : "passed",
-      detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });
+      status: !migrations.length || missingTables || issues.length ? "failed" : "passed",
+      detail: !migrations.length ? "No SQL migrations in supabase/migrations/." : missingTables ? "The plan requires stored data, but no application table was found in the migrations." : issues.length ? issues.join("\n") : `${tables.length} tables, all with RLS and policies.`, files: migrations });
   }
 
   checks.push({ id: "browser_e2e", name: "Browser workflow tests", critical: false, status: "skipped",

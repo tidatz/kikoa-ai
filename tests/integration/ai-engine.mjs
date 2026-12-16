@@ -26,7 +26,9 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  `);
  const {runPlan,runBuild,runModify}=await import("../../server/engine/orchestrator.ts");
  const {zuriBookingFiles}=await import("../../server/engine/zuri-booking.ts");
- const files=zuriBookingFiles();
+ const files=zuriBookingFiles("owner@example.invalid");
+ const mockFiles={...files,"booking.js":'document.querySelector("#booking").onsubmit = event => { event.preventDefault(); localStorage.setItem("booking", "saved"); };'};
+ let repairs=0;
  const block=([path,content])=>'<<<FILE path="'+path+'">>>\n'+content+'\n<<<END FILE>>>';
  const job=async(kind,mode)=>{
    const j={kind,projectId:id,userId:"alice",id:randomUUID(),input:{specId,mode,message:"Badilisha jina"}};
@@ -36,17 +38,26 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  };
  const read=async()=>Object.fromEntries((await pg.query("select path,content from project_files")).rows.map(r=>[r.path,r.content]));
  const versions=async()=>(await pg.query("select * from project_versions order by number")).rows;
- globalThis.fixture=async({route})=>({text:{
-   requirements:JSON.stringify({summary:"Booking",pages:[{name:"Booking",path:"index.html"}],database:{required:true}}),
+ globalThis.fixture=async({route,prompt})=>{
+ if (route==="codegen") {assert.match(prompt,/Staff signs in and reviews a persisted request/);assert.match(prompt,/backend-enforced permissions/);}
+ if (route==="debug") {repairs++;assert.match(prompt,/Approved workflow has backend wiring/);}
+ return {text:{
+   requirements:JSON.stringify({summary:"Booking",auth:{required:true},data:{persistenceRequired:true},acceptanceCriteria:["Guest submits a request and gets a reference.","Staff signs in and reviews a persisted request."],pages:[{name:"Booking",path:"index.html"}],database:{required:true}}),
    architecture:JSON.stringify({techProfile:"static-supabase",tasks:[{title:"Booking",files:Object.keys(files)}]}),
-   codegen:Object.entries(files).map(block).join("\n"),
+   codegen:Object.entries(mockFiles).map(block).join("\n"),
+   debug:block(["booking.js",files["booking.js"]]),
    review:"Jibu"
- }[route]});
+ }[route]};};
  await job("plan");
  await assert.rejects(job("build"),/approved/);
  await pg.exec("update project_specs set status='approved'");
  const build=await job("build");
  assert.ok(build.ok,build.error+JSON.stringify((await pg.query("select result from tasks")).rows));
+ assert.equal(repairs,1,"the existing debug loop must repair the mock before it is ready to review");
+ const runs=(await pg.query("select checks from test_runs order by created_at")).rows;
+ assert.deepEqual(runs.map(r=>r.checks.find(c=>c.id==="backend_wiring").status),["failed","passed"]);
+ assert.match(build.tests,/Browser workflows not tested/);
+ assert.equal((await pg.query("select checks from test_runs order by created_at desc limit 1")).rows[0].checks.find(c=>c.id==="backend_wiring").status,"passed");
  const before=await read();
  for(const path of Object.keys(files))assert.equal(before[path].trim(),files[path].trim());
  for(const mode of ["ask","plan"])assert.ok((await job("modify",mode)).ok);
