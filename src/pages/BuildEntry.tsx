@@ -75,7 +75,7 @@ function BuildScreen() {
     return () => cancelAnimationFrame(frame);
   }, [location.hash, ready, signedIn]);
   const [filter, setFilter] = useState("All");
-  const [preview, setPreview] = useState<EntryTemplate | null>(null);
+  const [preview, setPreview] = useState<EntryTemplate | null>(() => params.get("template")==="zuri" && !params.has("copy") && !params.has("resume") ? ENTRY_TEMPLATES.find(t=>t.id==="zuri")??null : null);
   const [intro, setIntro] = useState(false);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -255,6 +255,11 @@ function BuildScreen() {
           <h1>{sw ? <>Unataka kujenga<span> nini leo?</span></> : <>What will you build<span> today?</span></>}</h1>
           <div>{sw ? "Eleza wazo lako, watumiaji na kazi kuu ya mfumo." : "Describe your idea, who it’s for and what it should do."}</div>
         </div>
+        <Link className="k-zuri-proof" to={sw?"/examples/zuri":"/examples/zuri?lang=en"}>
+          <img src="/kikoa/zuri.webp" width="64" height="46" alt="" />
+          <span><strong>{sw?"Jaribu Zuri Stays":"Try Zuri Stays"}</strong><small>{sw?"Kutoka ombi la chumba hadi idhini. Bila akaunti.":"From room request to approval. No account needed."}</small></span>
+          <ArrowRight size={19} aria-hidden="true"/>
+        </Link>
         <form className="k-entry-composer" onSubmit={submit}>
           {draft.template && <button type="button" className="k-entry-chip" onClick={() => update(draft.idea, "")} aria-label="Remove selected template">{ENTRY_TEMPLATES.find(t => t.id === draft.template)?.name} <X size={13} /></button>}
           <textarea ref={input} value={draft.idea} onChange={e => update(e.target.value, draft.template)}
@@ -317,6 +322,7 @@ function BuildScreen() {
       {preview ? <>
         <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
         {templateError && <p role="alert">{templateError}</p>}
+        {preview.id==="zuri" && params.get("template")!=="zuri" && <Link className="k-zuri-gallery-link" to={sw?"/examples/zuri":"/examples/zuri?lang=en"}>{sw?"Jaribu ombi na idhini bila akaunti":"Try a request and approval without an account"} <ArrowRight size={16} aria-hidden="true"/></Link>}
         <footer><p className="k-preview-note">{!signedIn ? "Sign in to copy this project. Database access depends on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate(preview.id)}>{busy ? "Opening template…" : sw?"Tumia template":"Use template"} <ArrowRight size={16} /></button></footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && (planOnly ? `Plan only · ${planPrice} AI Coins.` : `Planning and the first build use up to ${price} AI Coins.`)}</p>
