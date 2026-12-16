@@ -48,7 +48,7 @@ function fixture(features = ["database"], maxProjects: number | null = 5) {
   const transaction = async (id: string, callback: any) => { assert.equal(id, user); calls.push("transaction"); return callback(tx); };
   const app = new Hono().use("*", sameOrigin, async (c, next) => { (c as any).set("user", { id: user, email: "owner@example.test", emailVerified: true }); await next(); })
     .route("/api", createStarterRoutes(transaction as any));
-  app.onError((error: any, c) => c.json({ message: error.message }, error.status || 500));
+  app.onError((error: any, c) => c.json({ error:{message:error.message,code:error.code,details:error.details} }, error.status || 500));
   const request = (copyId = randomUUID(), template = "zuri", origin = "http://localhost") => app.request("/api/starters/" + template + "/copy", {
     method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ copyId }),
   });
@@ -99,9 +99,9 @@ for (const template of ENTRY_TEMPLATES.filter(t => t.id !== "zuri")) {
     assert.equal(retry.status, 200);
     assert.deepEqual(f.records.get(projectFiles)!.map(r => [r.path, r.content]), originals);
     assert.equal(f.records.get(projectVersions)!.length, 1);
-    const preview = fixture([]); assert.equal((await preview.request(randomUUID(), template.id)).status, 201);
-    assert.deepEqual(preview.records.get(projectFiles)!.map(r => r.path), ["index.html"]);
-    assert.match(preview.records.get(messages)![0].content, /visual preview/);
+    const ineligible = fixture([]); assert.equal((await ineligible.request(randomUUID(), template.id)).status, 402);
+    assert.deepEqual(ineligible.records.get(projectFiles), []);
+    assert.deepEqual(ineligible.records.get(messages), []);
   });
 }
 
@@ -136,20 +136,35 @@ test("retrying copyId returns the same project without new files, chat, checkpoi
   assert.equal(f.records.get(projectVersions)!.length, 1);
 });
 
+test("retrying an older visual copy does not present it as a complete system", async()=>{
+  const f=fixture(), copyId=randomUUID();
+  assert.equal((await f.request(copyId)).status,201);
+  f.records.get(projects)![0].techProfile="static-web";
+  const before=f.calls.filter(c=>c==="insert").length;
+  const result=await f.request(copyId);
+  assert.equal(result.status,409);
+  assert.equal((await result.json()).error.code,"starter_legacy_copy");
+  assert.equal(f.calls.filter(c=>c==="insert").length,before);
+});
 test("copy identity is isolated by caller even when two callers use the same copyId", async () => {
   const first = fixture(), second = fixture(), copyId = randomUUID();
   const a = await (await first.request(copyId)).json(), b = await (await second.request(copyId)).json();
   assert.notEqual(a.data.project.id, b.data.project.id);
 });
 
-test("existing package limits and frontend-only plan behavior are preserved", async () => {
+test("project limits and database requirements prevent creating partial system copies", async () => {
   const limited = fixture(["database"], 0);
   assert.equal((await limited.request()).status, 402);
   assert.equal(limited.calls.filter(c => c === "insert").length, 0);
   const frontend = fixture([]);
-  assert.equal((await frontend.request()).status, 201);
-  assert.equal(frontend.records.get(projects)![0].techProfile, "static-web");
-  assert.deepEqual(frontend.records.get(projectFiles)!.map(r => r.path), ["index.html"]);
+  for(const id of ["zuri","soko","flow-expense-log"]){
+    const denied=await frontend.request(randomUUID(),id);
+    assert.equal(denied.status,402);
+    assert.equal((await denied.json()).error.details.reason,"database_required");
+  }
+  assert.equal(frontend.calls.filter(c=>c==="insert").length,0);
+  assert.deepEqual(frontend.records.get(projects),[]);
+  assert.deepEqual(frontend.records.get(projectFiles),[]);
 });
 
 test("cross-site requests and invalid starter inputs write nothing", async () => {
@@ -169,6 +184,6 @@ for(const flow of workflows)test(flow[0]+" copies privately without an AI build"
  assert.equal(f.records.get(projectVersions)![0].fileCount,3);
  assert.equal(f.records.get(projects)![0].settings.starter.flow,key);
  const free=fixture([]);
- assert.equal((await free.request(randomUUID(),key)).status,201);
- assert.equal(free.records.get(projectVersions)![0].fileCount,1);
+ assert.equal((await free.request(randomUUID(),key)).status,402);
+ assert.deepEqual(free.records.get(projectVersions),[]);
 });

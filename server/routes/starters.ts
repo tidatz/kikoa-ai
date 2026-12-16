@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { projects, conversations, messages, projectSpecs } from "../../db/schema.ts";
 import { ENTRY_TEMPLATES } from "../../src/lib/entry-templates.ts";
 import { starterBlueprint } from "../engine/starter-blueprint.ts";
-import { body, notFound, ok, payment } from "../http.ts";
+import { AppError, body, notFound, ok, payment } from "../http.ts";
 import { asUser } from "../db.ts";
 import { type AuthUser, userOf } from "../auth.ts";
 import { rateLimit } from "../ratelimit.ts";
@@ -29,9 +29,13 @@ routes.post("/starters/:id/copy", rateLimit("starter-copy", 8, 60_000), async c 
    .replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5");
  const result=await transaction(u.id,async tx=>{
    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${u.id}, 0))`);
-   const [existing]=await tx.select({ id:projects.id }).from(projects).where(and(eq(projects.id,id),eq(projects.ownerId,u.id)));
-   if (existing) return { project:existing, alreadyCopied:true };
+   const [existing]=await tx.select({ id:projects.id, techProfile:projects.techProfile }).from(projects).where(and(eq(projects.id,id),eq(projects.ownerId,u.id)));
+   if (existing) {
+     if (existing.techProfile !== "static-supabase") throw new AppError(409,"starter_legacy_copy","This copy request already created a visual-only project. Choose the system template again to create a new copy.");
+     return { project:{id:existing.id}, alreadyCopied:true };
+   }
    const ent=await entitlements(tx,u.id);
+   if (!ent.features.includes("database")) throw payment("This system template requires a plan with database access. No project was created.", {reason:"database_required"});
    const limit=ent.plan.maxProjects;
    const rows=await tx.execute(sql`select count(*)::int n from projects where owner_id=${u.id}`);
    if (limit!=null && Number((rows.rows??rows)[0].n)>=limit) throw payment(`Your package allows ${limit} projects. Remove a project or choose a larger package.`);

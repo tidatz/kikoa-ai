@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createRequire} from "node:module";
+import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {createServer} from "vite";
 
 // No real sign-in, AI or production API calls. Uses the optional template browser tools.
-test("guest copy resumes once, preserves the original prompt and never starts AI", {skip:!process.env.ZURI_TEST_DATABASE_URL,timeout:80000},async t=>{
-  const tools=createRequire(new URL("./fixtures/zuri-tools/package.json",import.meta.url));
+test("guest copy needs a database entitlement, resumes once and preserves the original prompt", {skip:!process.env.ZURI_TEST_DATABASE_URL,timeout:140000},async t=>{
+  const tools=createRequire(process.env.ZURI_TEST_TOOLS_DIR
+    ? resolve(process.env.ZURI_TEST_TOOLS_DIR,"package.json")
+    : new URL("./fixtures/zuri-tools/package.json",import.meta.url));
   const chrome=(await import(pathToFileURL(tools.resolve("@sparticuz/chromium")).href)).default;
   const browser=await tools("playwright").chromium.launch({executablePath:await chrome.executablePath(),args:chrome.args});
   t.after(()=>browser.close());
@@ -19,8 +22,9 @@ test("guest copy resumes once, preserves the original prompt and never starts AI
   await server.listen();
   const url=server.resolvedUrls!.local[0];
   const p=await browser.newPage({locale:"en-US"});
-  p.setDefaultTimeout(10000);
+  p.setDefaultTimeout(22000);
   const errors:string[]=[], sent:any[]=[], edits:any[]=[];
+  let features:string[]=[];
   p.on("pageerror",(e:Error)=>errors.push(e.message));
   await p.route("**/*",async (route:any)=>{
     const req=route.request(), u=new URL(req.url());
@@ -30,7 +34,7 @@ test("guest copy resumes once, preserves the original prompt and never starts AI
     if(req.method()==="PUT") edits.push(req.postDataJSON());
     if(req.method()==="POST" && key.endsWith("/messages")) sent.push(req.postDataJSON());
     const data:Record<string,unknown>={
-      "public/entry-pricing":{plan:1,build:3},me:{user:{id:"test",role:"user",emailVerified:true},balance:20,features:[],plan:{}},
+      "public/entry-pricing":{plan:1,build:3},me:{user:{id:"test",role:"user",emailVerified:true},balance:20,features,plan:{}},
       projects:Array.from({length:6},(_,i)=>({id:String(i),name:"Shop "+i,status:i===5?"failed":"ready_for_review"})),
       "projects/demo":{project:{name:"Demo",id:"demo",status:"ready_for_review"},files:[{path:"index.html"}],versions:[],jobs:[],access:"write"},
       "projects/demo/preview-url":{url:"about:blank",expiresAt:"2099-01-01"},
@@ -40,25 +44,33 @@ test("guest copy resumes once, preserves the original prompt and never starts AI
     return route.fulfill({json:{ok:true,data:data[key]??[]}});
   });
 
+  await p.addInitScript(()=>localStorage.setItem("kikoa.language","sw"));
   await p.setViewportSize({width:390,height:820});
-  await p.goto(url+"build");
+  await p.goto(url+"build",{waitUntil:"domcontentloaded"});
   const prompt="Please preserve this unrelated draft";
   await p.locator(".k-entry-composer textarea:enabled").fill(prompt);
   await p.locator(".k-template").filter({hasText:"Zuri Stays"}).click();
-  await p.locator("dialog[open] .k-primary").click();
+  await p.getByRole("dialog").getByText(/Inahitaji kifurushi chenye database/).waitFor();
+  assert.equal(await p.getByRole("dialog").locator("iframe").count(),0);
+  await p.getByRole("button",{name:"Ingia ili kutumia template",exact:true}).click();
   await p.waitForURL("**/login?next=*");
   const next=new URL(p.url()).searchParams.get("next")!;
   assert.match(next,/^\/build\?copy=/);
   assert.deepEqual(sent,[]);
   await p.evaluate(()=>{localStorage.testAuth="yes"});
-  await p.goto(new URL(next,url).href);
+  await p.goto(new URL(next,url).href,{waitUntil:"domcontentloaded"});
+  await p.locator(".k-copy-error").filter({hasText:"Hakuna mradi ulioundwa."}).waitFor();
+  assert.deepEqual(sent,[]);
+  assert.equal(await p.locator(".k-entry-composer textarea").inputValue(),prompt);
+  features=["database"];
+  await p.goto(new URL(next,url).href,{waitUntil:"domcontentloaded"});
   await p.waitForURL("**/app/projects/demo");
   assert.deepEqual(sent,["starters/zuri/copy"]);
-  await p.goto(new URL(next,url).href);
+  await p.goto(new URL(next,url).href,{waitUntil:"domcontentloaded"});
   await p.locator(".k-copy-error").waitFor();
   assert.equal(await p.locator(".k-entry-composer textarea").inputValue(),prompt);
   await p.locator(".kw-list button").first().click();
-  await p.getByRole("button",{name:"Use template",exact:true}).click();
+  await p.getByRole("button",{name:"Tumia template",exact:true}).click();
   await p.waitForURL("**/app/projects/demo");
   assert.deepEqual(sent,["starters/zuri/copy","starters/flow-reading-list/copy"]);
   assert.deepEqual(errors,[]);
