@@ -39,6 +39,24 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
     };
     return route.fulfill({json:{ok:true,data:data[key]??[]}});
   });
+  async function checkDialogKeyboard(trigger: ReturnType<typeof p.locator>) {
+    await trigger.focus();
+    await p.keyboard.press("Enter");
+    const dialog = p.getByRole("dialog");
+    const close = dialog.getByRole("button", {name:"Close",exact:true});
+    await close.waitFor();
+    assert.ok(await close.evaluate(el=>el===document.activeElement),"dialog should take focus");
+    assert.ok((await close.boundingBox())!.width>=40,"close needs a usable touch width");
+    assert.ok(await dialog.evaluate(el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1}),"dialog should fit viewport");
+    await p.keyboard.press("Shift+Tab");
+    assert.ok(await dialog.evaluate(el=>el.contains(document.activeElement)),"reverse tab must stay within modal");
+    assert.ok(await close.evaluate(el=>el!==document.activeElement),"reverse tab should wrap to last control");
+    await p.keyboard.press("Tab");
+    assert.ok(await close.evaluate(el=>el===document.activeElement),"forward tab should wrap to close");
+    await p.keyboard.press("Escape");
+    await dialog.waitFor({state:"detached"});
+    assert.ok(await trigger.evaluate(el=>el===document.activeElement),"focus should return to trigger");
+  }
   for(const width of [360,390,1366]){
     await p.setViewportSize({width,height:800});
     await p.goto(url+"build");
@@ -63,6 +81,7 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
         await p.getByRole("button",{name:"Close",exact:true}).click();
       }
     }
+    await checkDialogKeyboard(p.locator(".kw-list button").first());
     const search=p.getByLabel("Tafuta project");
     await search.waitFor();
     const rows=p.locator(".k-recent-grid a");
@@ -100,6 +119,8 @@ test("mobile and desktop builder with local auth and API fixtures", {skip:!proce
     await p.locator(".kv-editor").waitFor({state:"detached"});
     assert.deepEqual(edits.at(-1),{content:"<h1>Karibu</h1><p>Keep</p><div style='width:800px;height:10px'></div>",path:"index.html",expectedSha:"f".repeat(64)});
     assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    if(await p.locator("#workspace-tab-files").isVisible()) await p.locator("#workspace-tab-files").click();
+    await checkDialogKeyboard(p.getByRole("button",{name:"Project settings",exact:true}));
   }
   assert.equal(sent.length,3);
   assert.deepEqual(errors,[]);

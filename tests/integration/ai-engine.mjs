@@ -120,5 +120,42 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  await assert.rejects(job("modify","edit"),/Files changed/);
  assert.equal((await read())["index.html"],"newer");
  assert.equal((await versions()).length,4);
+
+ // First-build pre-authorization and a sufficient ceiling are not answers to the plan.
+ const decisionProject=randomUUID(), decisionSpec=randomUUID(), decisionJob=randomUUID();
+ await pg.query("insert into projects(id,owner_id,name,slug) values($1,'alice','Decision project','decision-project')",[decisionProject]);
+ await pg.query("insert into project_specs(id,project_id,version,brief) values ($1,$2,1,$3::jsonb)",
+   [decisionSpec,decisionProject,JSON.stringify({idea:"Build a single page for a community event.",entryMaxCoins:50})]);
+ await pg.query("insert into job_runs(id,user_id,project_id,kind,status,input) values($1,'alice',$2,'plan','queued',$3::jsonb)",
+   [decisionJob,decisionProject,JSON.stringify({specId:decisionSpec,entryOrigin:"http://localhost",planPrice:1})]);
+ await pg.exec("insert into coin_accounts(user_id,balance) values('alice',50) on conflict(user_id) do update set balance=50");
+ globalThis.fixture=async ({route})=>{
+   if(route==="requirements")return {text:JSON.stringify({
+     summary:"Event website",pages:[{name:"Event",path:"index.html"}],auth:{required:false},data:{persistenceRequired:false},
+     acceptanceCriteria:["The home page explains the event."],clarifications:[
+       {question:"Which language?",options:["Kiswahili","English"],defaultAssumption:"Kiswahili",answer:"English"},
+       {question:"Which event audience?",options:["Adults","Families"],defaultAssumption:"Adults",answer:"Families"},
+     ],
+   })};
+   assert.equal(route,"architecture","No code generation should start");
+   return {text:JSON.stringify({techProfile:"static-web",tasks:[{title:"Event website",files:["index.html"]}]})};
+ };
+ const {runJob}=await import("../../server/worker.ts");
+ const fetchStub=globalThis.fetch;
+ let workerDispatches=0;
+ try {
+   globalThis.fetch=async()=>{workerDispatches++;throw Error("Unexpected external network call in worker fixture");};
+   await runJob(decisionJob);
+ } finally { globalThis.fetch=fetchStub; }
+ const [decisionPlan]=(await pg.query("select status,requirements from project_specs where id=$1",[decisionSpec])).rows;
+ assert.equal(decisionPlan.status,"draft");
+ assert.deepEqual(decisionPlan.requirements.clarifications.map(v=>v.answer),[undefined,undefined]);
+ const decisionJobs=(await pg.query("select kind,status,events from job_runs where project_id=$1",[decisionProject])).rows;
+ assert.equal(decisionJobs.length,1);
+ assert.equal(decisionJobs[0].kind,"plan");
+ assert.equal(decisionJobs[0].status,"succeeded");
+ assert.ok(decisionJobs[0].events.some(e=>e.type==="review"&&/questions/.test(e.message)));
+ assert.equal(workerDispatches,0);
+ assert.equal((await pg.query("select balance from coin_accounts where user_id='alice'")).rows[0].balance,50);
  }finally{hooks.deregister();delete globalThis.localDb;delete globalThis.fixture;await pg.close()}
 });

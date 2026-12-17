@@ -75,3 +75,19 @@ test("output-limit retries once; provider errors aren't reissued", async () => {
   await assert.rejects(structuredPlanStage("architecture", async () => { throw providerError; },
     readRequirements, async () => { assert.fail("No provider retry expected"); }), e => e === providerError);
 });
+
+test("multiple decisions keep choices, reject impossible choices, and strip fabricated answers", () => {
+  const clarifications = [
+    {question:"Who may review requests?",why:"This determines record access.",options:["Assigned staff","Team leads"],defaultAssumption:"Assigned staff",answer:"Team leads"},
+    {question:"Which language?",why:"This determines interface copy.",options:["Kiswahili","English"],defaultAssumption:"Kiswahili",answer:"English"},
+  ];
+  const result = readRequirements(j({...minimalRequirements,clarifications}));
+  assert.equal(result.clarifications?.length,2);
+  assert.deepEqual(result.clarifications?.[0].options,["Assigned staff","Team leads"]);
+  assert.equal(Object.hasOwn(result.clarifications![0],"answer"),false);
+  for (const invalid of [
+    [...clarifications,clarifications[0]],
+    [{...clarifications[0],options:["Assigned staff","assigned staff"]}],
+    [{...clarifications[0],options:["Team leads","Guests"]}],
+  ]) assert.throws(()=>readRequirements(j({...minimalRequirements,clarifications:invalid})),/clarifications/);
+});

@@ -8,6 +8,16 @@ const filePath = text.refine(path => {
   try { normalizePath(path); return true; } catch { return false; }
 });
 const named = z.looseObject({ name: text });
+const choice = z.string().trim().min(1).max(600);
+// Strip anything not in this shape, including a model-supplied "answer".
+const clarification = z.object({
+  question: z.string().trim().min(1).max(600),
+  why: z.string().trim().min(1).max(600).optional(),
+  defaultAssumption: choice,
+  options: z.array(choice).min(2).max(4).optional(),
+}).refine(c => !c.options || (c.options.includes(c.defaultAssumption)
+  && new Set(c.options.map(o => o.toLowerCase())).size === c.options.length),
+  { path: ["options"], message: "Use distinct options and include the planned assumption." });
 const requirementsOutput = z.looseObject({
   summary: text,
   projectType: text.optional(),
@@ -18,7 +28,7 @@ const requirementsOutput = z.looseObject({
   // Older minimal outputs did not always include payments; validate the flag when supplied.
   payments: z.looseObject({ required: z.boolean() }).optional(),
   acceptanceCriteria: textList.min(1),
-  clarifications: z.array(z.looseObject({ question: text, why: text.optional(), defaultAssumption: text })).max(50).optional(),
+  clarifications: z.array(clarification).max(50).refine(values => new Set(values.map(c => c.question.toLowerCase())).size === values.length, "Use distinct questions.").optional(),
   roles: z.array(z.looseObject({ name: text, permissions: text })).optional(),
   integrations: z.array(z.looseObject({ name: text, required: z.boolean() })).optional(),
 });

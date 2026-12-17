@@ -54,17 +54,23 @@ test("visual save and restore with repository migrations and tenant role checks"
  assert.equal((await pin("stale")).status,409);
  assert.deepEqual((await pg.query("select settings from projects")).rows[0].settings,{starter:{id:"soko"},instructions:"Use TZS"});
  const spec=randomUUID();
- await pg.query("insert into project_specs(id,project_id,version,requirements,architecture,status) values($1,$2,1,$3,'{}','draft')",[spec,id,JSON.stringify({clarifications:[{question:"Language?",defaultAssumption:"English"}]})]);
+ await pg.query("insert into project_specs(id,project_id,version,requirements,architecture,status) values($1,$2,1,$3,'{}','draft')",[spec,id,JSON.stringify({clarifications:[{question:"Language?",defaultAssumption:"English",options:["English","Kiswahili"]},{question:"Who can view bookings?",defaultAssumption:"Authorized staff only", options:["Authorized staff only","Guest sees their own booking"]}]})]);
  const approve="/specs/"+spec+"/approve";
  assert.equal((await request(approve,{answers:[]},"alice","POST")).status,400);
- assert.equal((await request(approve,{answers:["Kiswahili"]},"alice","POST")).status,409);
+ assert.equal((await request(approve,{},"alice","POST")).status,400);
+ assert.equal((await request(approve,{answers:["English",""]},"alice","POST")).status,400);
+ assert.equal((await request(approve,{answers:["English","Authorized staff only"]},"alice","POST")).status,200);
+ assert.deepEqual((await pg.query("select requirements from project_specs where id=$1",[spec])).rows[0].requirements.clarifications.map(c=>c.answer),["English","Authorized staff only"]);
+ await pg.query("update project_specs set status='draft',requirements=requirements #- '{clarifications,0,answer}' #- '{clarifications,1,answer}' where id=$1",[spec]);
+ assert.equal((await request(approve,{answers:["Kiswahili","Authorized staff only"]},"alice","POST")).status,409);
  assert.equal((await request("/build",{},"alice","POST")).status,400);
  assert.equal((await pg.query("select count(*)::int n from job_runs")).rows[0].n,0);
  await pg.exec("insert into coin_accounts(user_id,balance) values('alice',4) on conflict(user_id) do update set balance=4");
- const replanning=async (maxCoins, key="same-confirmation")=>app.request("http://localhost/api/projects/"+id+"/specs/"+spec+"/replan",{
-   method:"POST",body:JSON.stringify({answers:["Kiswahili"],maxCoins}),headers:{"content-type":"application/json","x-test":"alice","idempotency-key":key}
+ const replanning=async (maxCoins, key="same-confirmation", answers=["Kiswahili","Authorized staff only"])=>app.request("http://localhost/api/projects/"+id+"/specs/"+spec+"/replan",{
+   method:"POST",body:JSON.stringify({answers,maxCoins}),headers:{"content-type":"application/json","x-test":"alice","idempotency-key":key}
  });
  assert.equal((await replanning(0)).status,409);
+ assert.equal((await replanning(1,"incomplete",["Kiswahili",""])).status,400);
  assert.equal(calls.length,0);
  const response=await replanning(1);
  assert.equal(response.status,202,await response.clone().text());
@@ -74,7 +80,7 @@ test("visual save and restore with repository migrations and tenant role checks"
  const plans=(await pg.query("select id,brief,status from project_specs order by version")).rows;
  assert.deepEqual(plans.map(p=>p.status),["superseded","draft"]);
  assert.equal(plans[1].id,job.specId);
- assert.deepEqual(plans[1].brief.confirmedClarifications,[{question:"Language?",answer:"Kiswahili"}]);
+ assert.deepEqual(plans[1].brief.confirmedClarifications,[{question:"Language?",answer:"Kiswahili"},{question:"Who can view bookings?",answer:"Authorized staff only"}]);
  assert.deepEqual((await pg.query("select kind,coins_reserved from job_runs")).rows,[{kind:"plan",coins_reserved:1}]);
  assert.equal((await pg.query("select balance from coin_accounts where user_id='alice'")).rows[0].balance,3);
  assert.equal((await request("/build",{},"alice","POST")).status,400);

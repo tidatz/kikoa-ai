@@ -35,6 +35,8 @@ import {
 } from "../infra/dns.ts";
 import { configuredPublishBase, isHostOrChild, isProviderHostname, normalHostname } from "../infra/hosted-domains.ts";
 import { isPublicHostingAddress, probeCustomProject } from "../infra/hosting-probe.ts";
+import { domainHttpsReady,shouldAttachDomain } from "../infra/dns-verification.ts";
+import { VERCEL_PRODUCTION_BLOCK } from "../infra/external-release.ts";
 import { saveIntegration, publicIntegration, USER_PROVIDERS } from "../infra/integrations.ts";
 import { randomToken, sha256 } from "../crypto.ts";
 import { getSetting } from "../settings.ts";
@@ -91,6 +93,9 @@ infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), a
     versionId: z.string().uuid().optional(), targetId: z.string().max(160).optional(),
     review: z.object({ previewId: z.string().uuid(), cases: z.array(z.enum(REVIEW_CASES.map(check=>check.id))).length(REVIEW_CASES.length) }).strict().optional(),
   }));
+  if(input.environment==="production" && input.provider==="vercel")throw bad(VERCEL_PRODUCTION_BLOCK);
+  if(input.environment==="production" && input.provider==="netlify" && !input.targetId)
+    throw bad("Choose an existing Netlify production site explicitly before requesting approval.");
   const targetProvider = input.provider;
   if (input.targetId) {
     if (targetProvider === "kikoa") throw bad("KIKOA Hosting does not accept an external destination.");
@@ -583,10 +588,15 @@ async function domainFor(userId: string, id: string, manage = false) {
 infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async (c) => {
   const u = userOf(c);
   const d = await domainFor(u.id, c.req.param("id"), true);
+  const input = c.req.header("content-type")?.includes("application/json")
+    ? await body(c,z.object({ attach:z.literal(true).optional(),hostname:z.string().max(253).optional() }).strict()) : {};
+  if (input.attach && input.hostname !== d.hostname) throw conflict("Review the exact domain before authorizing the hosting connection.");
   await asUser(u.id, (tx) => requireKikoaPublish(tx, d.projectId!));
   const cfg = await hostingConfig(c);
   const wanted = requiredRecords(d.hostname, d.verificationToken, cfg.target);
   const results = await Promise.all(wanted.map(async (record) => ({ ...record, ...await verifyRecord(record) })));
+  // Do not invalidate a formerly verified route if the resolver itself timed out.
+  if (results.some(r=>r.indeterminate)) throw conflict("DNS checks did not complete. The previous domain status was kept; retry in a moment.");
   const ownership = results.find((r) => r.purpose === "ownership")?.ok ?? false;
   const routingRecord = results.find((r) => r.purpose === "routing");
   const routing = routingRecord?.ok ?? false;
@@ -594,7 +604,7 @@ infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async
   // Store current DNS evidence before the HTTPS probe: the public route checks these fields.
   await asUser(u.id, async (tx) => {
     const existing = await tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id));
-    for (const { ok: verified, seen, ...record } of results) {
+    for (const { ok: verified, seen, detail: _detail, indeterminate: _indeterminate, ...record } of results) {
       const row = existing.find((r: typeof dnsRecords.$inferSelect) => r.purpose === record.purpose);
       const values = { ...record, status: verified ? "verified" : seen.length ? "mismatch" : "required", observedValues: seen };
       if (row) await tx.update(dnsRecords).set(values).where(eq(dnsRecords.id, row.id));
@@ -606,23 +616,30 @@ infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async
   let hosting = { ok: false, message: "Waiting for DNS verification." };
   let ssl: Awaited<ReturnType<typeof probeCustomProject>> = { status: "pending" };
   if (ownership && routing && routingRecord) {
+    let attached = !!d.hostingAttachedAt;
+    if (!attached) hosting = { ok:false,message:"DNS verified. Approve attaching this exact domain to KIKOA Hosting." };
     try {
-      if (!d.hostingAttachedAt) {
-        await attachPlatformAlias(d.hostname, cfg.siteId);
-        await asSystem((tx) => recordInstantApproval(tx, { userId: u.id, projectId: d.projectId, kind: "domain_alias",
-          summary: `Attach verified domain ${d.hostname} to KIKOA Hosting`, payload: { domainId: d.id } }));
-        await asUser(u.id, (tx) => tx.update(domains).set({ hostingAttachedAt: now }).where(eq(domains.id, d.id)));
+      if (shouldAttachDomain({confirmed:input.attach===true,matchedHostname:input.hostname===d.hostname,ownership,routing,alreadyAttached:attached})) {
+        // Recheck current administrative authority immediately before the provider action.
+        await domainFor(u.id,d.id,true);
+        await attachPlatformAlias(d.hostname,cfg.siteId);
+        await asSystem(async tx=>{
+          await recordInstantApproval(tx,{userId:u.id,projectId:d.projectId,kind:"domain_alias",
+            summary:`Attach verified domain ${d.hostname} to KIKOA Hosting`,payload:{domainId:d.id,hostname:d.hostname,siteId:cfg.siteId}});
+          await tx.update(domains).set({hostingAttachedAt:now}).where(eq(domains.id,d.id));
+        });
+        attached=true;
       }
-      hosting = { ok: true, message: "Attached to KIKOA Hosting. Certificate provisioning can take a few minutes." };
-      // Use platform addresses from the required DNS target, not a fresh customer DNS lookup.
-      const addresses = routingRecord.type === "A" ? [cfg.target.a] : await observe("A", cfg.target.cname);
-      const publicTargets = addresses.filter(isPublicHostingAddress).slice(0, 3);
-      if (!publicTargets.length) ssl = { status: "pending", error: "KIKOA's public hosting address could not be verified." };
-      else {
-        const probes = await Promise.all(publicTargets.map((address) => probeCustomProject(d.hostname, address, d.projectId!)));
-        ssl = probes.find((probe) => probe.status === "active") ?? probes[0];
+      if (attached) {
+        hosting = {ok:true,message:"Attached to KIKOA Hosting. HTTPS is checked against this exact project."};
+        // Pin only verified platform IPv4 addresses. Do not probe arbitrary customer DNS destinations.
+        const addresses = routingRecord.type === "A" ? [cfg.target.a] : await observe("A",cfg.target.cname);
+        const publicTargets = [...new Set(addresses)];
+        if(!publicTargets.length || publicTargets.length>8 || publicTargets.some(ip=>!isPublicHostingAddress(ip)))
+          ssl={status:"pending",error:"KIKOA’s public hosting addresses could not be fully verified."};
+        else ssl=domainHttpsReady(await Promise.all(publicTargets.map(address=>probeCustomProject(d.hostname,address,d.projectId!))));
       }
-    } catch (e) { hosting = { ok: false, message: (e as Error).message }; }
+    } catch (e) { hosting = { ok:false,message:(e as Error).message }; }
   }
   const connected = ownership && routing && hosting.ok && ssl.status === "active";
   const status = connected ? "connected" : ownership && routing ? "verified" : results.some((r) => r.seen.length) ? "verifying" : "pending_dns";
@@ -633,15 +650,16 @@ infraRoutes.post("/domains/:id/check", rateLimit("dns-check", 20, 60_000), async
   return ok(c, { domain: updated, check: lastCheck });
 });
 
-infraRoutes.get("/domains/:id/cloudflare-plan", async (c) => {
+infraRoutes.post("/domains/:id/cloudflare-plan", async (c) => {
   const u = userOf(c);
   const d = await domainFor(u.id, c.req.param("id"), true);
   const zone = await cloudflareZone(u.id, d.hostname);
   if (!zone) throw bad(`No Cloudflare zone named ${apexOf(d.hostname)} is accessible with your token.`);
-  const recs = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
-  const changes = await planCloudflareChanges(u.id, zone.id, recs.map((r: any) => ({ type: r.type, name: r.name, value: r.value, ttl: r.ttl })));
+  const cfg=await hostingConfig(c);
+  const required=requiredRecords(d.hostname,d.verificationToken,cfg.target).map(({type,name,value,ttl})=>({type,name,value,ttl}));
+  const changes=await planCloudflareChanges(u.id,zone.id,required);
   const actionable = changes.filter((ch: any) => ["create", "update"].includes(ch.action));
-  const ap = actionable.length ? await asSystem((tx) => createApproval(tx, { userId: u.id, projectId: d.projectId, kind: "dns_change",
+  const ap = actionable.length && !changes.some((ch:any)=>ch.action==="conflict") ? await asSystem((tx) => createApproval(tx, { userId: u.id, projectId: d.projectId, kind: "dns_change",
     summary: `Apply ${actionable.length} DNS change(s) in Cloudflare zone ${zone.name} for ${d.hostname}`, payload: { domainId: d.id, zoneId: zone.id, changes: actionable } })) : null;
   await asUser(u.id, (tx) => tx.update(domains).set({ dnsProvider: "cloudflare", cloudflareZoneId: zone.id }).where(eq(domains.id, d.id)));
   return ok(c, { zone, changes, approvalId: ap?.id ?? null });
@@ -652,14 +670,24 @@ infraRoutes.post("/domains/:id/cloudflare-apply", async (c) => {
   const input = await body(c, z.object({ approvalId: z.string().uuid() }));
   const d = await domainFor(u.id, c.req.param("id"), true);
   const [ap] = await asUser(u.id, (tx) => tx.select().from(approvals).where(eq(approvals.id, input.approvalId)));
-  if (!ap || ap.kind !== "dns_change" || (ap.payload as any).domainId !== d.id) throw notFound("Approval");
+  if (!ap || ap.userId!==u.id || ap.projectId!==d.projectId || ap.kind !== "dns_change" || (ap.payload as any)?.domainId !== d.id) throw notFound("Approval");
   if (ap.status !== "pending" || new Date(ap.expiresAt) < new Date()) throw conflict("This DNS approval is no longer valid. Review the changes again.");
   // Re-plan and require the exact same change set the user reviewed.
-  const p: any = ap.payload;
-  const recs = await asUser(u.id, (tx) => tx.select().from(dnsRecords).where(eq(dnsRecords.domainId, d.id)));
-  const fresh = (await planCloudflareChanges(u.id, p.zoneId, recs.map((r: any) => ({ type: r.type, name: r.name, value: r.value, ttl: r.ttl })))).filter((ch: any) => ["create", "update"].includes(ch.action));
-  if (sha256(JSON.stringify({ domainId: d.id, zoneId: p.zoneId, changes: fresh })) !== ap.payloadHash) throw conflict("DNS records changed since you reviewed them. Review the new plan.");
-  await asSystem((tx) => tx.update(approvals).set({ status: "approved", decidedAt: new Date() }).where(eq(approvals.id, ap.id)));
+  const p:any = ap.payload;
+  const zone=await cloudflareZone(u.id,d.hostname);
+  if(!zone || zone.id!==p.zoneId)throw conflict("Cloudflare’s zone changed. Review the DNS changes again.");
+  const recs=await asUser(u.id,tx=>tx.select().from(dnsRecords).where(eq(dnsRecords.domainId,d.id)));
+  const cfg=await hostingConfig(c);
+  const required=requiredRecords(d.hostname,d.verificationToken,cfg.target).map(({type,name,value,ttl})=>({type,name,value,ttl}));
+  const reviewed=await planCloudflareChanges(u.id,p.zoneId,required);
+  if(reviewed.some((ch:any)=>ch.action==="conflict"))throw conflict("A conflicting DNS record prevents this plan. No records were changed.");
+  const fresh=reviewed.filter((ch:any)=>["create","update"].includes(ch.action));
+  if(sha256(JSON.stringify({domainId:d.id,zoneId:p.zoneId,changes:fresh}))!==ap.payloadHash)throw conflict("DNS records changed since you reviewed them. Review the new plan.");
+  await domainFor(u.id,d.id,true);
+  const [claimed]=await asSystem(tx=>tx.update(approvals).set({status:"approved",decidedAt:new Date()}).where(and(
+    eq(approvals.id,ap.id),eq(approvals.userId,u.id),eq(approvals.status,"pending"),eq(approvals.payloadHash,ap.payloadHash),
+    sql`${approvals.expiresAt} > now()`)).returning({id:approvals.id}));
+  if(!claimed)throw conflict("This DNS plan already ran or expired. Verify DNS before retrying.");
   const applied = await applyCloudflareChanges(u.id, p.zoneId, fresh);
   await asSystem((tx) => tx.update(approvals).set({ status: "consumed" }).where(eq(approvals.id, ap.id)));
   for (const a of applied) {
@@ -684,9 +712,11 @@ infraRoutes.post("/domains/:id/primary", async (c) => {
 infraRoutes.delete("/domains/:id", async (c) => {
   const u = userOf(c);
   const d = await domainFor(u.id, c.req.param("id"));
+  if (d.projectId) await asUser(u.id,tx=>projectFor(tx,u.id,d.projectId!,"admin"));
   if (d.hostingAttachedAt) {
     const hostingCfg = await getSetting("platform.hosting");
-    await detachPlatformAlias(d.hostname, hostingCfg.netlifySiteId ?? process.env.SITE_ID ?? null).catch((e) => console.error("detach alias", e.message));
+    // Keep the mapping if the provider has not confirmed removal; retry instead of stranding an alias.
+    await detachPlatformAlias(d.hostname,hostingCfg.netlifySiteId ?? process.env.SITE_ID ?? null);
   }
   await asUser(u.id, (tx) => tx.delete(domains).where(eq(domains.id, d.id)));
   await audit({ actorId: u.id, action: "domain.removed", targetType: "domain", targetId: d.id, metadata: { hostname: d.hostname } });

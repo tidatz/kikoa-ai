@@ -1,7 +1,7 @@
 import { modes, resolveMode } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { changedPlanAnswers } from "../../src/lib/plan-answers.ts";
+import { changedPlanAnswers, completePlanAnswers } from "../../src/lib/plan-answers.ts";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { bodyLimit } from "hono/body-limit";
@@ -322,12 +322,13 @@ projectRoutes.post("/projects/:id/specs/:specId/replan", rateLimit("ai", 20, 60_
       if (!current || current.id!==currentSpecId || current.status!=="draft" || !current.architecture)
         throw conflict("Reload the current draft before re-planning.");
       const questions = current.requirements?.clarifications ?? [];
-      if (questions.length !== input.answers.length) throw bad("Review every question before re-planning.");
+      if (!completePlanAnswers(questions,input.answers)) throw bad("Choose or write an answer for every decision before re-planning.");
       const revised = changedPlanAnswers(questions,input.answers);
       if (!revised.length) throw bad("No answers changed. You can approve the current plan.");
       const brief = {...(current.brief as Record<string,unknown>)};
       const prior = Array.isArray(brief.confirmedClarifications) ? brief.confirmedClarifications as {question:string;answer:string}[] : [];
-      brief.confirmedClarifications = [...new Map([...prior,...revised].map(a=>[a.question,a])).values()];
+      const confirmed = questions.map((q:{question:string},i:number)=>({question:q.question,answer:input.answers[i]}));
+      brief.confirmedClarifications = [...new Map([...prior,...confirmed].map(a=>[a.question,a])).values()];
       if (JSON.stringify(brief.confirmedClarifications).length > 12_000) throw bad("The accumulated clarification answers are too long. Start a clean plan in Settings.");
       delete brief.entryMaxCoins;
       await tx.update(projectSpecs).set({status:"superseded"}).where(eq(projectSpecs.id,current.id));
@@ -348,14 +349,18 @@ projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
     if (!s || !s.architecture || s.id!==c.req.param("specId") || s.status==="superseded") throw conflict("Reload the latest plan before building.");
     const questions=s.requirements?.clarifications??[];
     if(input.answers && (input.answers.length!==questions.length || input.answers.join("").length>6000)) throw bad("Review the questions or shorten your answers.");
-    const requirements=input.answers?.length ? {...s.requirements,clarifications:questions.map((q:any,i:number)=>({...q,answer:input.answers![i]||q.defaultAssumption}))}:s.requirements;
     if(s.status==="approved"){
       if(input.answers?.some((a,i)=>a && a!==questions[i].answer))throw conflict("Already approved. Refresh to see the saved answers.");
       return s;
     }
+    if (!completePlanAnswers(questions,input.answers ?? []))
+      throw bad("Choose or write an answer for every decision before approving the plan.");
     if (changedPlanAnswers(questions,input.answers ?? []).length)
       throw conflict("Your answers change this plan. Re-plan with these answers before building.");
     await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved")));
+    const requirements=input.answers?.length
+      ? {...s.requirements,clarifications:questions.map((q:any,i:number)=>({...q,answer:input.answers![i]}))}
+      :s.requirements;
     const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date(), requirements }).where(eq(projectSpecs.id, s.id)).returning();
     return a;
   });

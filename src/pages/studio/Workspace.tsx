@@ -19,7 +19,8 @@ import "./Workspace.css";
 import { RuntimeGuide } from "./RuntimeGuide";
 import { BackendPermission } from "./BackendPermission";
 import { backendReasons } from "../../lib/backend-permission";
-import { changedPlanAnswers } from "../../lib/plan-answers";
+import { changedPlanAnswers, completePlanAnswers, type PlanDecision } from "../../lib/plan-answers";
+import { PlanDecisions } from "./PlanDecisions";
 import { hasCheckedPreview, requiresReleaseReview, REVIEW_CASES, type CaseId } from "../../lib/release-review";
 
 
@@ -487,12 +488,14 @@ function RePlan({ project, spec, pricing, onChanged, toast }: any) {
 function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast, sw }: any) {
   const { spec, project } = data;
   const req = spec.requirements ?? {}; const arch = spec.architecture ?? {};
-  const [answers,answer]=useState<string[]>(()=> (req.clarifications??[]).map((c:any)=>c.answer??""));
+  const questions: PlanDecision[] = req.clarifications ?? [];
+  const [answers,answer]=useState<string[]>(()=>questions.map(c=>spec.status === "approved" ? c.answer ?? "" : ""));
   const [working, setWorking] = useState(false);
-  const revised = spec.status === "draft" && changedPlanAnswers(req.clarifications ?? [], answers).length > 0;
+  const allAnswered = spec.status === "approved" || completePlanAnswers(questions, answers);
+  const revised = spec.status === "draft" && changedPlanAnswers(questions, answers).length > 0;
   const cost = revised ? (pricing?.plan ?? 1) : (pricing?.build ?? 3);
   const build = async () => {
-    if (working || busy) return;
+    if (working || busy || !allAnswered) return;
     setWorking(true);
     try {
       if (revised) {
@@ -514,21 +517,16 @@ function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast, sw
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
       </div>
-      {(req.clarifications ?? []).length > 0 && (
-        <div className="mt-4 space-y-2"><p className="text-subtle uppercase tracking-wider text-[11px]">Review assumptions before building</p>
-          {req.clarifications.map((c:any,i:number)=><label key={i} className="block text-sm">{c.question}
-            <span className="block text-muted">Default · {c.defaultAssumption}</span>
-            <input className="w-full bg-navy-950 border border-line rounded-lg px-3 py-2" placeholder="Override the default or leave blank" aria-label={c.question} value={answers[i]??""} maxLength={600}
-              disabled={!canWrite||working||busy||spec.status==="approved"} onChange={e=>answer(a=>a.map((v,j)=>i===j?e.target.value:v))}/>
-          </label>)}</div>
-      )}
+      <PlanDecisions questions={questions} answers={answers} sw={sw}
+        disabled={!canWrite || working || busy || spec.status === "approved"}
+        onAnswer={(i, value) => answer(previous => previous.map((v, j) => i === j ? value : v))} />
       <details className="mt-4 text-[13px]"><summary className="cursor-pointer text-cyan">Implementation tasks ({(arch.tasks ?? []).length}) and acceptance criteria</summary>
         <ol className="mt-2 space-y-1 list-decimal pl-5">{(arch.tasks ?? []).map((t: any) => <li key={t.seq}><span className="text-white">{t.title}</span> <span className="text-subtle">· {t.role}</span></li>)}</ol>
         <ul className="mt-3 space-y-1 list-disc pl-5 text-muted">{(req.acceptanceCriteria ?? []).map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
       </details>
       {canWrite && (
         <div className="mt-5 flex flex-wrap items-center gap-3">
-          <Button loading={working} disabled={busy || balance < cost} onClick={build}><Play className="size-4" />
+          <Button loading={working} disabled={busy || balance < cost || !allAnswered} onClick={build}><Play className="size-4" />
             {revised ? (sw ? "Panga upya kwa majibu haya" : "Re-plan with these answers") : (sw ? "Idhinisha na anza kujenga" : "Approve & start building")}</Button>
           <span className="text-[12px] text-muted">{cost} AI Coins · {revised ? (sw ? "Mpango pekee, build haitaanza" : "Plan only, no build starts") : (sw ? "Build ikifeli vipimo, Coins zitarudishwa" : "Refunded if the build fails its checks")}</span>
         </div>
@@ -795,8 +793,11 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
   const isVite = project.techProfile === "vite-react";
   const eligibleDomain = me?.features?.includes("custom_domains") ?? false;
   const selected = destinations.find((p: any) => p.id === provider);
+  const unsupportedVercelProduction = production && provider === "vercel";
+  const missingNetlifyProductionTarget = production && provider === "netlify" && !targetId;
   const missingProdDb = needsReview && production && !databases?.some(d => d.projectId === project.id && d.environment === "production" && d.status === "active");
   const blocked = !validTarget || !selected?.available || (isVite && provider === "kikoa") || missingProdDb
+    || unsupportedVercelProduction || missingNetlifyProductionTarget
     || (needsReview && production && (!checkedPreview || reviewCases.length !== REVIEW_CASES.length || access !== "admin"));
   useEffect(() => {
     if (!open) return;
@@ -822,6 +823,8 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
             ? <p className="text-[13px] text-muted mt-1">Buy a domain from a registrar, then <Link className="text-cyan" to={`/app/domains?project=${encodeURIComponent(project.id)}`}>connect it to this project</Link>. KIKOA does not charge for or register the domain.</p>
             : <p className="text-[13px] text-muted mt-1">Custom domains require an eligible plan. <Link className="text-cyan" to="/pricing">View Pricing</Link>.</p>}
         </div>
+        {unsupportedVercelProduction && <Notice tone="warn">{sw ? `Vercel bado inaruhusu Preview pekee hapa. Tumia Netlify iliyothibitishwa${isVite ? "" : " au KIKOA Hosting"} kwa production.` : `Vercel Preview is available here, but production promotion is not verified. Use a verified Netlify target${isVite ? "" : " or KIKOA Hosting"} for production.` }</Notice>}
+        {missingNetlifyProductionTarget && <Notice tone="warn">{sw ? "Chagua site halisi ya Netlify uliyoidhinisha kwa production." : "Choose the exact existing Netlify production site."}</Notice>}
         {missingProdDb && <Notice tone="warn">This app needs a verified production database. <Link to="/app/databases" className="text-cyan">Open Databases</Link>. Development credentials are never used for public releases.</Notice>}
         {latestTest?.status === "failed" && <Notice tone="warn">Latest checks failed ({latestTest.summary}). Resolve the issues before publishing.</Notice>}
         {failure && <Notice tone="bad">{failure}</Notice>}

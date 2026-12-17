@@ -1,3 +1,4 @@
+import { VERCEL_PRODUCTION_BLOCK } from "./infra/external-release.ts";
 import { backendReasons } from "../src/lib/backend-permission.ts";
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
@@ -20,7 +21,7 @@ import { templateExportFiles } from "./engine/template-export.ts";
 import { applyOps, filesMap } from "./engine/files.ts";
 import { RESERVED_CONFIG, profileById } from "./engine/registry.ts";
 import { sandbox } from "./infra/sandbox.ts";
-import { deployToNetlify, deployToVercel, verifyUrl, type Artifact } from "./infra/deploy.ts";
+import { deployToNetlify, deployToVercel, releaseNetlify, verifyUrl, type Artifact } from "./infra/deploy.ts";
 import { supabase, managementToken, projectRequest } from "./infra/supabase.ts";
 import { inspectDevelopmentTarget } from "./infra/guided-database.ts";
 import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
@@ -154,6 +155,10 @@ async function runDeploy(job: JobRow) {
     return { ok: false, error: msg };
   };
 
+  if (production && dep.provider === "vercel") return fail(VERCEL_PRODUCTION_BLOCK);
+  if (production && dep.provider === "netlify" && !dep.providerSiteId)
+    return fail("Choose an existing Netlify production site explicitly before requesting approval.");
+
   const authorizeRelease = async (admin: boolean) => asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, admin ? "admin" : "write"));
   const validateRelease = async (expectedProduction?: string | null) => {
     const { project: current } = await authorizeRelease(false);
@@ -227,7 +232,7 @@ async function runDeploy(job: JobRow) {
 
   await asSystem((tx) => tx.update(deployments).set({ status: "deploying" }).where(eq(deployments.id, dep.id)));
   await setStage(job.id, "deploy", 50, `Deploying to ${dep.provider}`);
-  let url: string; let siteId: string | undefined; let deployId: string | undefined;
+  let url: string; let siteId: string | undefined; let deployId: string | undefined; let exactProductionVerified = false;
   const recheckPublication = async () => {
     const recheck = await validateRelease(production ? release.database?.fingerprint : undefined);
     if (recheck.candidate.fingerprint !== release.candidate.fingerprint || recheck.database?.fingerprint !== release.database?.fingerprint)
@@ -246,8 +251,16 @@ async function runDeploy(job: JobRow) {
         ? await confirmProviderResource(await connectorCredential(dep.userId, dep.provider), dep.provider, dep.providerSiteId) : null;
       await recheckPublication();
       const r = dep.provider === "netlify"
-        ? await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
+        ? production
+          ? await releaseNetlify(dep.userId,{siteId:target!.id,siteName:target!.name,artifact,marker:dep.id,
+              reauthorize:recheckPublication,
+              recordStage:stage => asSystem(tx => tx.update(deployments).set({
+                url:stage.url,providerSiteId:stage.siteId,providerDeployId:stage.id,
+              }).where(eq(deployments.id,dep.id))),
+            })
+          : await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production:false })
         : await deployToVercel(dep.userId, { projectName: target?.name ?? `kikoa-${project.slug}`.slice(0, 90), projectId: target?.id, artifact, production });
+      exactProductionVerified = production && dep.provider === "netlify";
       for (const l of r.logs) await deployLog(dep.id, l);
       url = r.url; siteId = r.providerSiteId; deployId = r.providerDeployId;
       if (dep.provider === "netlify" && !target && siteId && settings.netlifySiteId !== siteId) {
@@ -261,8 +274,9 @@ async function runDeploy(job: JobRow) {
   // Verify this exact unpublished revision, not a cached public URL or the previous live revision.
   // Leave the previous production deployment live if the new revision fails.
   const candidateUrl = dep.provider === "kikoa" ? `${origin}/s/d-${dep.id}/` : url;
-  const v = await verifyUrl(candidateUrl);
-  await deployLog(dep.id, `URL reachability: HTTP ${v.status}. This does not verify application workflows.`);
+  const v = exactProductionVerified ? { ok:true, status:200 } : await verifyUrl(candidateUrl);
+  await deployLog(dep.id, exactProductionVerified ? "Verified the promoted artifact. This does not verify application workflows."
+    : `URL reachability: HTTP ${v.status}. This does not verify application workflows.`);
   if (!v.ok) {
     if (dep.provider === "kikoa") await asSystem((tx) => tx.update(deployments).set({ status: "failed" }).where(eq(deployments.id, dep.id)));
     return fail(`Deployed URL did not respond successfully (HTTP ${v.status}).`);

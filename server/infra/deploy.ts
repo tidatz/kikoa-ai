@@ -1,6 +1,8 @@
 import { sha1 } from "../crypto.ts";
 import { providerError, unavailable } from "../http.ts";
+import { netlifyCandidateUrl, releaseStagedNetlify, VERCEL_PRODUCTION_BLOCK, verifyExternalArtifact, type VerifiedExternalCandidate } from "./external-release.ts";
 import { userSecret, platformSecret } from "./integrations.ts";
+import { normalHostname } from "./hosted-domains.ts";
 
 /**
  * Deployment adapters. Each takes a file artifact and returns the provider's deployment
@@ -12,13 +14,14 @@ export interface DeployResult { providerSiteId?: string; providerDeployId?: stri
 const NETLIFY = "https://api.netlify.com/api/v1";
 
 async function nf(token: string, path: string, init: RequestInit = {}) {
-  const res = await fetch(`${NETLIFY}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) }, signal: AbortSignal.timeout(30000) });
+  const res = await fetch(`${NETLIFY}${path}`, { ...init, redirect:"error", headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) }, signal: AbortSignal.timeout(30000) });
   const json: any = await res.json().catch(() => ({}));
   if (!res.ok) throw providerError("Netlify", res.status, json?.message);
   return json;
 }
 
-export async function deployToNetlify(userId: string, opts: { siteId?: string | null; siteName: string; artifact: Artifact; production: boolean }): Promise<DeployResult> {
+export async function deployToNetlify(userId: string, opts: { siteId?: string | null; siteName: string; artifact: Artifact; production: boolean; exactDraft?: boolean }): Promise<DeployResult> {
+  if (opts.production) throw unavailable("Netlify production must be staged and verified before promotion.");
   const s = await userSecret(userId, "netlify");
   if (!s) throw unavailable("Connect your Netlify account in Settings → Integrations to deploy to Netlify.");
   const logs: string[] = [];
@@ -32,7 +35,7 @@ export async function deployToNetlify(userId: string, opts: { siteId?: string | 
   const bySha: Record<string, string> = {};
   for (const [p, buf] of Object.entries(opts.artifact)) { const h = sha1(buf); digest[`/${p}`] = h; bySha[h] = p; }
   const deploy = await nf(s.secret.token, `/sites/${siteId}/deploys`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files: digest, draft: !opts.production }),
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files: digest, draft: true }),
   });
   logs.push(`Deploy ${deploy.id} created; uploading ${deploy.required?.length ?? 0} files`);
   for (const h of deploy.required ?? []) {
@@ -48,7 +51,49 @@ export async function deployToNetlify(userId: string, opts: { siteId?: string | 
   }
   if (state !== "ready") throw new Error(`Netlify deploy did not become ready (state: ${state}). ${d.error_message ?? ""}`);
   logs.push("Netlify reports the deploy is ready");
-  return { providerSiteId: siteId!, providerDeployId: deploy.id, url: opts.production ? d.ssl_url ?? d.url : d.deploy_ssl_url ?? d.deploy_url, logs };
+  return { providerSiteId: siteId!, providerDeployId: deploy.id, url: opts.exactDraft ? netlifyCandidateUrl(deploy.id, d.links?.permalink ?? d.deploy_ssl_url) : d.deploy_ssl_url ?? d.deploy_url, logs };
+}
+
+/** Stages the exact static artifact and changes production only after verification. */
+export async function releaseNetlify(userId:string, opts:{ siteId:string; siteName:string; artifact:Artifact; marker:string;
+  recordStage:(candidate:VerifiedExternalCandidate)=>Promise<unknown>; reauthorize:()=>Promise<unknown> }):Promise<DeployResult> {
+  const s = await userSecret(userId, "netlify");
+  if (!s) throw unavailable("Netlify is not connected.");
+  const sitePath = `/sites/${encodeURIComponent(opts.siteId)}`;
+  const readCurrent = async () => {
+    const site = await nf(s.secret.token,sitePath);
+    if (site.id !== opts.siteId) throw new Error("Netlify site does not match the approved destination.");
+    const id = site.published_deploy?.id;
+    if (typeof id !== "string" || !/^[a-f0-9]{24}$/.test(id)) return null;
+    if (typeof site.name!=="string" || !/^[a-z0-9-]+$/.test(site.name)) throw new Error("Netlify did not confirm the production site name.");
+    const verificationUrl=netlifyCandidateUrl(id,`https://${id}--${site.name}.netlify.app`);
+    const url = new URL(site.ssl_url || site.published_deploy.ssl_url || verificationUrl);
+    if (url.protocol !== "https:" || !normalHostname(url.hostname) || url.username || url.password || url.port)
+      throw new Error("Netlify did not return a valid HTTPS production URL.");
+    // A custom vanity domain can point elsewhere or redirect. Use the confirmed production pointer and provider permalink, not that hostname, for server-side verification.
+    return { id, url:url.origin, verificationUrl };
+  };
+  const result = await releaseStagedNetlify({
+    siteId:opts.siteId, readCurrent,
+    stage:async () => {
+      const staged = await deployToNetlify(userId,{siteId:opts.siteId,siteName:opts.siteName,production:false,exactDraft:true,
+        artifact:{...opts.artifact,[`kikoa-release-${opts.marker}.txt`]:Buffer.from(opts.marker)}});
+      return { id:staged.providerDeployId!,siteId:staged.providerSiteId!,url:staged.url,logs:staged.logs };
+    },
+    recordStage:opts.recordStage, reauthorize:opts.reauthorize,
+    verify:url => verifyExternalArtifact(url,opts.marker),
+    promote:id => nf(s.secret.token, `${sitePath}/deploys/${encodeURIComponent(id)}/restore`, { method:"POST" }),
+    waitFor:async id => {
+      for (let attempt=0;attempt<6;attempt++) {
+        const current = await readCurrent();
+        if (current?.id === id) return current;
+        if (attempt<5) await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+      throw new Error("Netlify did not confirm the published deployment ID.");
+    },
+  });
+  return {url:result.url,providerSiteId:result.siteId,providerDeployId:result.id,
+    logs:[...result.logs,"Verified immutable draft and confirmed the exact production artifact after promotion."]};
 }
 
 export async function rollbackNetlify(userId: string, siteId: string, deployId: string) {
@@ -58,12 +103,13 @@ export async function rollbackNetlify(userId: string, siteId: string, deployId: 
 }
 
 export async function deployToVercel(userId: string, opts: { projectName: string; projectId?: string; artifact: Artifact; production: boolean }): Promise<DeployResult> {
+  if (opts.production) throw unavailable(VERCEL_PRODUCTION_BLOCK);
   const s = await userSecret(userId, "vercel");
   if (!s) throw unavailable("Connect your Vercel account in Settings → Integrations to deploy to Vercel.");
   const team = s.config.teamId ? `?teamId=${encodeURIComponent(s.config.teamId)}` : "";
   const api = async (path: string, init: RequestInit = {}) => {
     const res = await fetch(`https://api.vercel.com${path}${path.includes("?") ? team.replace("?", "&") : team}`, {
-      ...init, headers: { authorization: `Bearer ${s.secret.token}`, "content-type": "application/json" }, signal: AbortSignal.timeout(60000),
+      ...init, redirect:"error", headers: { authorization: `Bearer ${s.secret.token}`, "content-type": "application/json" }, signal: AbortSignal.timeout(60000),
     });
     const json: any = await res.json().catch(() => ({}));
     if (!res.ok) throw providerError("Vercel", res.status, json?.error?.message);
