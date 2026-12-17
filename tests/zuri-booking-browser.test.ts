@@ -201,6 +201,18 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     assert.equal(calls.length, 0);
   });
 
+  await t.test("mobile guest sees the room estimate before submitting and can change the room without a write", async () => {
+    await reset();
+    await fill({ ...details, departure: day(9) });
+    assert.match((await page.locator("#stay-estimate").textContent())!,/TSh 380,000/);
+    await page.locator("[name=room]").selectOption("ocean");
+    assert.match((await page.locator("#stay-estimate").textContent())!,/TSh 570,000/);
+    await page.locator("[name=departure]").fill(day(7));
+    assert.equal((await page.locator("#stay-estimate").textContent())!.trim(),"");
+    assert.equal(calls.length,0);
+    assert.equal((await rows()).length,0);
+  });
+
   await t.test("exact public CSP permits modules and RPC while a rapid double submit stores one normalized request", async () => {
     await reset();
     assert.equal(await page.evaluate(() => globalThis.origin), "null", "CSP must retain the opaque sandbox origin");
@@ -317,10 +329,14 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     try{
       // Only the Auth interface is simulated; all persistence and staff checks
       // run under actual PostgreSQL roles with generated SQL in the same database.
+      let sdkAttempts = 0, sdkFailures = 1;
       await staff.route("**/*",route=>{
         const url=route.request().url();
         if(new URL(url).origin===fixtureOrigin)return route.continue();
-        if(url!=="https://esm.sh/@supabase/supabase-js@2")return route.abort();
+        if(!["https://esm.sh/@supabase/supabase-js@2","https://esm.sh/@supabase/supabase-js@2?target=es2022"].includes(url))return route.abort();
+        sdkAttempts++;
+        if(sdkFailures>0){sdkFailures--;return route.abort();}
+
         return route.fulfill({headers:{"Access-Control-Allow-Origin":"*","Content-Type":"text/javascript"},body:`
           export function createClient(url,key){
             let token="";
@@ -338,13 +354,24 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
       desk.setDefaultTimeout(12000);
       desk.on("dialog",dialog=>dialog.accept());
       const login=async(email:string,code="")=>{
-        await desk.locator("#desk summary").click();
+        if(!await desk.locator("#desk").evaluate((el:HTMLDetailsElement)=>el.open)) await desk.locator("#desk summary").click();
         await desk.locator("#staff input").nth(0).fill(email);
         await desk.locator("#staff input").nth(1).fill("fixture-password");
         if(code)await desk.locator("#staff input").nth(2).fill(code);
         await desk.locator("#staff").getByRole("button",{name:"Sign in",exact:true}).click();
       };
-      await desk.goto(fixtureOrigin+"/site/");await login("outsider@example.test");
+      await desk.goto(fixtureOrigin+"/site/");
+      assert.equal(sdkAttempts,0,"SDK must not load until the staff desk opens");
+      await desk.locator("#desk summary").click();
+      await desk.locator("#desk-retry").waitFor({state:"visible"});
+      assert.equal(sdkAttempts,1);
+      assert.equal(await desk.locator("#staff button").first().isDisabled(),true,"cannot submit before Auth initializes");
+      assert.match((await desk.locator("#desk-note").textContent())!,/No sign-in was attempted/);
+      await desk.locator("#desk-retry").click();
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("confirmed staff account"));
+      assert.equal(sdkAttempts,2);
+      assert.equal(await desk.locator("#desk-retry").isVisible(),false);
+      await login("outsider@example.test");
       await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Unable to complete"));
       assert.equal(await desk.locator("#staff-tools").isVisible(),false);
       await desk.reload();await login("owner@example.test",setupCode);
@@ -360,6 +387,14 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
       await desk.reload();await login("owner@example.test");
       await first.getByText("garden · confirmed",{exact:true}).waitFor();
       assert.equal((await database.query("select count(*)::int as n from public.zuri_decisions")).rows[0].n,1);
+      sdkFailures=2;const lastAttempts=sdkAttempts;
+      await desk.reload();await desk.locator("#desk summary").click();
+      await desk.locator("#desk-retry").waitFor({state:"visible"});await desk.locator("#desk-retry").click();
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Reload this page"));
+      assert.equal(await desk.locator("#desk-retry").isVisible(),false);
+      assert.equal(await desk.locator("#staff button").first().isDisabled(),true);
+      await desk.locator("#desk summary").click();await desk.locator("#desk summary").click();
+      assert.equal(sdkAttempts,lastAttempts+2,"failure cannot cause an unbounded retry loop");
     }finally{await staff.close();}
   });
 

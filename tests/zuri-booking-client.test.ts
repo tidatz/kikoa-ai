@@ -68,3 +68,30 @@ test("malformed or unrelated fragments cannot supply a request identity", () => 
   for (const hash of ["", "#booking", "#zuri_request=anything", "#zuri_request=00000000-0000-4000-8000-000000000000&zuri_fingerprint=bad"])
     assert.equal(client.readPending(hash), null);
 });
+
+test("room estimate is deterministic, price-labeled currency is not part of the request", () => {
+  const twoNights = { ...valid, p_arrival: "2027-01-12", p_departure: "2027-01-14" };
+  assert.deepEqual(client.stayEstimate(twoNights, "2027-01-12"), { nights: 2, total: 380_000 });
+  assert.deepEqual(client.stayEstimate({ ...twoNights, p_room:"ocean" }, "2027-01-12"), { nights: 2, total: 570_000 });
+  for(const change of [{p_room:"constructor"},{p_departure:"2027-01-12"},{p_arrival:"2027-02-30"},{p_departure:"2027-03-07"},{p_arrival:"2027-01-11"}]) {
+    assert.equal(client.stayEstimate({...twoNights,...change},"2027-01-12"),null);
+  }
+  assert.deepEqual(Object.keys(client.normalizedBooking(new FormData())),
+    ["p_arrival","p_departure","p_guests","p_room","p_contact"]);
+});
+
+test("mounted estimate changes rooms and clears invalid dates without sending anything", () => {
+  const date = new Date().toISOString().slice(0,10);
+  const tomorrow = (n: number) => new Date(Date.parse(date) + n*86_400_000).toISOString().slice(0,10);
+  const values: Record<string,{value:string}> = { arrival:{value:tomorrow(3)}, departure:{value:tomorrow(5)}, room:{value:"garden"} };
+  const events: Record<string,Function> = {};
+  const button = {}, output = {textContent:""}, status = {}, fields = {};
+  const form = { querySelector:()=>button, elements:{namedItem:(key:string)=>values[key]}, addEventListener:(k:string,v:Function)=>events[k]=v };
+  const nodes: Record<string,unknown> = {"#booking":form,"#booking-fields":fields,"#booking-status":status,"#new-booking":{addEventListener(){}}, "#stay-estimate":output};
+  client.mountBookingForm({querySelector:(k:string)=>nodes[k]}, {url:"https://db.invalid",key:"fixture"}, {crypto:webcrypto,location:{hash:""},fetch:()=>assert.fail("No estimate network call")});
+  assert.match(output.textContent,/TSh 380,000 for 2 nights/);
+  values.room.value="ocean"; events.change();
+  assert.match(output.textContent,/TSh 570,000 for 2 nights/);
+  values.departure.value=values.arrival.value; events.input();
+  assert.equal(output.textContent,"");
+});

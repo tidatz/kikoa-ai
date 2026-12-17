@@ -50,19 +50,19 @@ export const deskHtml=`<details id="desk"><summary>Property staff · Reservation
 <form id="staff"><label>Email<input type="email" required autocomplete="username"></label>
 <label>Password<input type="password" minlength="8" required autocomplete="current-password"></label>
 <label>First owner setup code<input type="password" maxlength="48" autocomplete="off"></label>
-<button>Sign in</button><button value="join">Register</button></form>
+<button disabled aria-describedby="desk-note">Sign in</button><button disabled aria-describedby="desk-note" value="join">Register</button></form>
 <p role="status" id="desk-note">Connect Supabase to use the staff desk.</p>
+<button type="button" id="desk-retry" hidden>Retry loading staff desk</button>
 <div hidden id="staff-tools"><button id="desk-refresh">Refresh</button> <button id="signout">Sign out</button>
 <div id="reservations" class="list"></div>
 <button id="prev">Previous</button> <button id="next">Next</button></div></details>`;
 
 export const deskClient=`
-async function openDesk(){
+async function openDesk(moduleUrl){
  const get=id=>document.getElementById(id), form=get("staff"), tools=get("staff-tools"), list=get("reservations");
  const report=value=>get("desk-note").textContent=value;
  form.querySelectorAll("button").forEach(b=>b.disabled=true);
- if(!SUPABASE_URL||!SUPABASE_ANON_KEY)return;
- const {createClient}=await import("https://esm.sh/@supabase/supabase-js@2");
+ const {createClient}=await import(moduleUrl);
  const db=createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:false,detectSessionInUrl:false}});
  let offset=0,loading=false;
  form.querySelectorAll("button").forEach(b=>b.disabled=false);
@@ -125,8 +125,26 @@ async function openDesk(){
  });
 }
 if(typeof document!=="undefined" && document.querySelector("#desk")){
- document.querySelector("#desk").addEventListener("toggle",()=>openDesk().catch(()=>{
-   document.querySelector("#desk-note").textContent="Unable to load staff tools.";
- }),{once:true});
+ const desk=document.querySelector("#desk"), retry=document.querySelector("#desk-retry"), note=document.querySelector("#desk-note");
+ const sdk="https://esm.sh/@supabase/supabase-js@2";
+ let attempts=0, loading=false, initialized=false;
+ async function loadStaffTools(){
+   if(!desk.open||loading||initialized||attempts>=2||!SUPABASE_URL||!SUPABASE_ANON_KEY)return;
+   loading=true;retry.hidden=true;desk.setAttribute("aria-busy","true");
+   note.textContent="Loading staff desk…";
+   try{
+     // A failed module URL may be cached for this document. Give one explicit retry a fresh URL.
+     await openDesk(attempts++===0?sdk:sdk+"?target=es2022");
+     initialized=true;
+   }catch{
+     retry.hidden=attempts>=2;
+     note.textContent=retry.hidden
+       ?"Staff desk could not load. Reload this page to try again."
+       :"Staff desk could not load. Check your connection and retry. No sign-in was attempted.";
+   }finally{loading=false;desk.removeAttribute("aria-busy")}
+ }
+ desk.addEventListener("toggle",()=>{if(attempts===0)loadStaffTools()});
+ retry.addEventListener("click",loadStaffTools);
+ if(desk.open)loadStaffTools();
 }
 `;
