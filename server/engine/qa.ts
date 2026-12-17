@@ -1,6 +1,7 @@
+import { hasBrowserCredential } from "../infra/browser-source-safety.ts";
 import * as acorn from "acorn";
 import { backendSourceCheck, requiresPersistence } from "./backend-source-check.ts";
-import { RESERVED_CONFIG } from "./registry.ts";
+import { RESERVED_CONFIG, RESERVED_ROUTER } from "./registry.ts";
 import { templateBootstrapCodes } from "./template-export.ts";
 import { isPublicProjectFile } from "../infra/public-project-files.ts";
 
@@ -9,6 +10,7 @@ export interface Check { id: string; name: string; status: "passed" | "failed" |
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/sb_secret_[0-9a-zA-Z_-]{16,}/, "Supabase secret key"],
   [/whsec_[0-9a-zA-Z_-]{16,}/, "webhook signing secret"],
+  [/sk-(?:proj-|svcacct-)[A-Za-z0-9_-]{16,}/, "private OpenAI key"],
   [/sk_live_[0-9a-zA-Z]{10,}/, "live secret key"],
   [/snp_[0-9a-zA-Z]{16,}/, "Snippe API key"],
   [/-----BEGIN (RSA |EC )?PRIVATE KEY-----/, "private key"],
@@ -63,11 +65,11 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
   const broken: string[] = [];
   for (const p of html) for (const ref of localRefs(files[p])) {
     const target = resolveRef(p, ref);
-    if (!(target in files) && target !== RESERVED_CONFIG) broken.push(`${p} → ${ref}`);
+    if (!(target in files) && target !== RESERVED_CONFIG && target !== RESERVED_ROUTER) broken.push(`${p} → ${ref}`);
   }
   for (const p of js) {
     const re = /import\s+(?:[^'"]+from\s+)?["'](\.{1,2}\/[^"']+)["']/g; let m: RegExpExecArray | null;
-    while ((m = re.exec(files[p]))) { const t = resolveRef(p, m[1]); if (!(t in files) && t !== RESERVED_CONFIG) broken.push(`${p} → ${m[1]}`); }
+    while ((m = re.exec(files[p]))) { const t = resolveRef(p, m[1]); if (!(t in files) && t !== RESERVED_CONFIG && t !== RESERVED_ROUTER) broken.push(`${p} → ${m[1]}`); }
   }
   checks.push({ id: "references", name: "Links and asset references resolve", critical: true, status: broken.length ? "failed" : "passed",
     detail: broken.length ? `Missing targets:\n${broken.slice(0, 15).join("\n")}` : "All local links, scripts, styles and imports resolve.", files: [...new Set(broken.map((b) => b.split(" → ")[0]))] });
@@ -128,8 +130,11 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
       || bootstrapCodes.some(code => files[p].toLowerCase().includes(code)))) {
       sec.push(`${p}: private owner setup material in browser source`);
     }
+    if (browserSource && hasBrowserCredential(files[p])) sec.push(`${p}: private credential in browser asset`);
     if (p === RESERVED_CONFIG) continue;
     for (const [re, label] of SECRET_PATTERNS) if (re.test(files[p])) sec.push(`${p}: ${label}`);
+    if (browserSource && /\b(?:OPENAI_API_KEY|SUPABASE_SECRET_KEY|SNIPPE_API_KEY|STRIPE_SECRET_KEY|DATABASE_URL)\b/.test(files[p]))
+      sec.push(`${p}: server-only credential reference in browser source`);
     if (/service_role/i.test(files[p]) && !privateBackend) sec.push(`${p}: Supabase service-role reference in public or unsupported source`);
     if (/\beval\s*\(|new Function\s*\(/.test(files[p]) && /\.(m?js|html)$/.test(p)) sec.push(`${p}: dynamic code evaluation`);
     if (/<script[^>]+src=["']http:\/\//i.test(files[p])) sec.push(`${p}: script loaded over insecure http`);
@@ -190,6 +195,15 @@ function normalizePage(p: string) {
 export function deploymentChecks(files: Record<string, string>, profile: string): Check[] {
   const checks = runStaticChecks(files, { profile });
   return profile === "vite-react" ? checks.filter(check => check.id === "security") : checks;
+}
+
+export function manualAcceptanceChecks(spec?: { status?: string; requirements?: unknown } | null): Check[] {
+  const requirements = spec?.status === "approved" ? spec.requirements as { acceptanceCriteria?: unknown } | null : null;
+  const criteria = requirements?.acceptanceCriteria;
+  if (!Array.isArray(criteria)) return [];
+  return criteria.slice(0, 30).flatMap((item, index): Check[] => typeof item === "string" && item.trim()
+    ? [{ id: "acceptance_" + index, name: "Verify requirement " + (index + 1), status: "skipped", critical: false, detail: item.trim().slice(0, 600) }]
+    : []);
 }
 
 export function summarize(checks: Check[]) {

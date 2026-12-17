@@ -22,8 +22,13 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  await pg.exec(`
  insert into profiles(id,email) values ('alice','owner@example.invalid');
  insert into projects(id,owner_id,name,slug) values('${id}','alice','Booking','booking');
- insert into project_specs(id,project_id,version,brief) values('${specId}','${id}',1,'{"idea":"Nijengee mfumo wa kuhifadhi vyumba"}');
+
  `);
+ const lastInstruction="Usiwahi kumwonyesha mgeni barua pepe za wageni wengine.";
+ const longBrief="Nijengee mfumo wa kuhifadhi vyumba. "+("Maelezo ya biashara. ".repeat(350))+lastInstruction;
+ assert.ok(longBrief.length>5000);
+ await pg.query("insert into project_specs(id,project_id,version,brief) values ($1,$2,1,$3::jsonb)",
+   [specId,id,JSON.stringify({idea:longBrief})]);
  const {runPlan,runBuild,runModify}=await import("../../server/engine/orchestrator.ts");
  const {zuriBookingFiles}=await import("../../server/engine/zuri-booking.ts");
  const files=zuriBookingFiles("owner@example.invalid");
@@ -39,8 +44,8 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  const read=async()=>Object.fromEntries((await pg.query("select path,content from project_files")).rows.map(r=>[r.path,r.content]));
  const versions=async()=>(await pg.query("select * from project_versions order by number")).rows;
  globalThis.fixture=async({route,prompt})=>{
- if (route==="codegen") {assert.match(prompt,/Staff signs in and reviews a persisted request/);assert.match(prompt,/backend-enforced permissions/);}
- if (route==="debug") {repairs++;assert.match(prompt,/Approved workflow has backend wiring/);}
+ if (route==="codegen") {assert.match(prompt,/Staff signs in and reviews a persisted request/);assert.match(prompt,/backend-enforced permissions/);assert.ok(prompt.includes(lastInstruction));}
+ if (route==="debug") {repairs++;assert.ok(prompt.includes(lastInstruction));assert.match(prompt,/Approved workflow has backend wiring/);}
  return {text:{
    requirements:JSON.stringify({summary:"Booking",auth:{required:true},data:{persistenceRequired:true},acceptanceCriteria:["Guest submits a request and gets a reference.","Staff signs in and reviews a persisted request."],pages:[{name:"Booking",path:"index.html"}],database:{required:true}}),
    architecture:JSON.stringify({techProfile:"static-supabase",tasks:[{title:"Booking",files:Object.keys(files)}]}),

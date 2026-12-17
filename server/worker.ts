@@ -1,5 +1,6 @@
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
+import { withBrowserRuntime } from "./infra/browser-router.ts";
 import { browserDbModule } from "./infra/browser-db-config.ts";
 import { publicProjectFiles } from "./infra/public-project-files.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
@@ -103,7 +104,7 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     if (pkg.scripts?.lint) steps.push({ cmd: "npm", args: ["run", "lint"] });
     if (pkg.scripts?.test) steps.push({ cmd: "npm", args: ["test"] });
     steps.push({ cmd: "npm", args: ["run", "build"] });
-    const source = { ...templateExportFiles(files), [RESERVED_CONFIG]: configModule };
+    const source = withBrowserRuntime(templateExportFiles(files), configModule);
     const { results, artifact } = await sandbox().collect({ files: source, build: steps, outDir: "dist", timeoutMs: 10 * 60_000 });
     await asSystem((tx) => tx.insert(buildRuns).values({ projectId: project.id, jobId: job.id, kind: "production_build", command: steps.map((s) => `${s.cmd} ${s.args.join(" ")}`).join(" && "),
       status: artifact ? "passed" : "failed", exitCode: results.at(-1)?.exitCode ?? null, logs: results.map((r) => `${r.stdout}\n${r.stderr}`).join("\n---\n"), durationMs: results.reduce((s, r) => s + r.durationMs, 0) }));
@@ -111,8 +112,7 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     return publicProjectFiles(Object.fromEntries(Object.entries(artifact).map(([p, b64]) => [p, Buffer.from(b64, "base64")])));
   }
   const out: Artifact = {};
-  for (const [p, c] of Object.entries(publicProjectFiles(files))) out[p] = Buffer.from(c);
-  out[RESERVED_CONFIG] = Buffer.from(configModule);
+  for (const [p, c] of Object.entries(publicProjectFiles(withBrowserRuntime(files, configModule)))) out[p] = Buffer.from(c);
   return out;
 }
 

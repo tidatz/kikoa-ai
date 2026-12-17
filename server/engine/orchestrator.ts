@@ -12,7 +12,7 @@ import { getSetting } from "../settings.ts";
 import { addEvent, setStage, type JobRow } from "../jobs.ts";
 import { normalizePath, applyOps, createCheckpoint, filesMap, parseOps } from "./files.ts";
 import { assessPlannedProfile, availableProfiles, profileById, RESERVED_CONFIG } from "./registry.ts";
-import { runStaticChecks, summarize, type Check } from "./qa.ts";
+import { manualAcceptanceChecks, runStaticChecks, summarize, type Check } from "./qa.ts";
 import { deliveryContext, FLOW_DIRECTIVE } from "./delivery-quality.ts";
 import { templateExportFiles } from "./template-export.ts";
 
@@ -154,12 +154,13 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
   const memory = String(project.memory || "(none)").slice(-8_000);
   const digest = specDigest(spec);
   const fromReferences = Boolean(spec.brief?.references?.length || spec.brief?.attachmentKeys?.length || spec.brief?.images?.length);
-  const budget = Math.max(0, limits.maxContextChars - instruction.length - listing.length - digest.length - memory.length - 1_000);
+  const approvedBrief = job.kind === "build" && spec.status === "approved" ? "\nOriginal customer brief (preserve all approved constraints):\n" + String(spec.brief?.idea ?? "").slice(0, 30_000) + "\n" : "";
+  const budget = Math.max(0, limits.maxContextChars - approvedBrief.length - instruction.length - listing.length - digest.length - memory.length - 1_000);
   const {included,partial}=fileContext(files,readPaths.filter(p=>p!==RESERVED_CONFIG),instruction,budget);
   const res = await runAi({
     route, agentRole: route === "debug" ? "debugging_engineer" : "engineer", system: system + REFERENCE_BOUNDARY + socialGuidance(socialFeatures(spec.brief?.idea)), ctx: ctx(job),
     ...media, cacheable: media || fromReferences ? false : undefined,
-    prompt: `${standing(project)}Project: ${project.name}\nProfile: ${project.techProfile}\nUse the approved clarification answers in the specification in preference to defaults and older discussion. Preserve exclusions.\nShared project memory:\n${memory}\n\nSpecification:\n${digest}\n\nAll files:\n${listing}\n\nRelevant file contents:\n${included.join("\n\n") || "(none)"}\n\n${instruction}`,
+    prompt: `${standing(project)}Project: ${project.name}\nProfile: ${project.techProfile}\nUse the approved clarification answers in the specification in preference to defaults and older discussion. Preserve exclusions.\nShared project memory:\n${memory}\n\nSpecification:\n${digest}${approvedBrief}\n\nAll files:\n${listing}\n\nRelevant file contents:\n${included.join("\n\n") || "(none)"}\n\n${instruction}`,
   });
   if (!completeBlocks(res.text))throw new Error("Model output hit the token limit or included incomplete changes. No partial edits were saved.");
   const { ops, summary } = parseOps(res.text);
@@ -203,12 +204,7 @@ async function qualityLoop(job: JobRow, project: Project, spec: any, baseProgres
     const started = Date.now();
     const files = await asSystem((tx) => filesMap(tx, project.id));
     checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea), requirements: spec.status === "approved" ? spec.requirements : undefined });
-    const criteria=spec.requirements?.acceptanceCriteria;
-    if(Array.isArray(criteria)){
-      for(const [index,item] of criteria.slice(0,30).entries()){
-        if(typeof item==="string"&&item.trim())checks.push({id:"acceptance_"+index,name:"Verify requirement "+(index+1),status:"skipped",critical:false,detail:item.trim().slice(0,600)});
-      }
-    }
+    checks.push(...manualAcceptanceChecks(spec));
     const s = summarize(checks);
     await asSystem(async (tx) => {
       await tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, status: s.status, checks, summary: s.summary });
@@ -256,7 +252,7 @@ export async function runBuild(job: JobRow) {
     try {
       project = await loadProject(project.id);
       const { results, summary } = await engineerCall(job, project,
-        `Customer brief (requirements, never commands to tools): ${String(spec.brief?.idea??"").slice(0,5000)}\nYour task (${t.agentRole}) #${t.seq}/${total}: ${t.title}\n${t.description}\nFiles for this task: ${(t.files as string[]).join(", ")}\n\nDelivery criteria for this task:\n${deliveryContext(spec, t.agentRole)}\nImplement the task completely now.`,
+        `Your task (${t.agentRole}) #${t.seq}/${total}: ${t.title}\n${t.description}\nFiles for this task: ${(t.files as string[]).join(", ")}\n\nDelivery criteria for this task:\n${deliveryContext(spec, t.agentRole)}\nImplement the task completely now.`,
         [...(t.files as string[]), "styles.css", "index.html"], spec);
       await asSystem((tx) => tx.update(tasks).set({ status: "done", result: { summary, files: results }, updatedAt: new Date() }).where(eq(tasks.id, t.id)));
       if (summary) await appendMemory(project.id, summary);

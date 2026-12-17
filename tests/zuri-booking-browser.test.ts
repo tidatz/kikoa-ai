@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { zuriBookingFiles, ZURI_MIGRATION } from "../server/engine/zuri-booking.ts";
 import { templateBootstrapCodes } from "../server/engine/template-export.ts";
+import { withBrowserRuntime } from "../server/infra/browser-router.ts";
 import { serveProjectFiles } from "../server/infra/serve-project.ts";
 
 // The adapter is deliberately local. It runs the actual migration and RPC as
@@ -69,7 +70,8 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
         res.setHeader("Access-Control-Allow-Headers","apikey, content-type, authorization");
         if(req.method==="OPTIONS"){res.writeHead(204).end();return;}
         if(req.method!=="POST" || req.headers.apikey!==apiKey){res.writeHead(403).end();return;}
-        const user=req.headers.authorization==="Bearer fixture-owner" ? ownerId : req.headers.authorization==="Bearer fixture-outsider" ? outsiderId : null;
+        const user=req.headers.authorization==="Bearer fixture-owner" ? ownerId : (req.headers.authorization==="Bearer fixture-outsider" ||
+          req.headers.authorization?.endsWith(".fixture") && req.headers.authorization.includes("Bearer eyJ0eXAiOiJKV1QifQ.")) ? outsiderId : null;
         if(!user){res.writeHead(403).end();return;}
         let raw="";for await (const part of req)raw+=part;
         const p=JSON.parse(raw);
@@ -87,7 +89,7 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
           res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify(staffRpc==="zuri_desk"?result.rows:result.rows[0].result));
         }catch{
           await connection.query("rollback").catch(()=>{});
-          res.writeHead(400,{"Content-Type":"application/json"}).end(JSON.stringify({message:"Operation denied"}));
+          res.writeHead(403,{"Content-Type":"application/json"}).end(JSON.stringify({message:"Operation denied"}));
         }finally{await connection.end();}
         return;
       }
@@ -135,6 +137,25 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
           res.writeHead(200, { "Content-Type": "application/json" }).end("invalid-json"); return;
         }
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result.rows[0].request_id));
+        return;
+      }
+      if (/^\/bridge(?:-missing)?\//.test(requestUrl.pathname)) {
+        const missing = requestUrl.pathname.startsWith("/bridge-missing/");
+        const bridgeFiles=withBrowserRuntime({
+          "index.html": '<!doctype html><html lang="sw"><head><title>Router fixture</title></head><button id="book">Tuma ombi</button><button id="staff-only">Rekodi za mapokezi</button><output id="result" role="status"></output><script type="module" src="./router.js"></script></html>',
+          "router.js": `import {callRpc} from "./kikoa.router.js";
+            const result=document.querySelector("#result");
+            const user="eyJ0eXAiOiJKV1QifQ."+btoa(JSON.stringify({role:"authenticated",sub:"outside"})).replace(/=+$/,"")+".fixture";
+            document.querySelector("#book").onclick=async()=>{
+              const now=new Date(), start=new Date(+now+3*86400000).toISOString().slice(0,10), end=new Date(+now+5*86400000).toISOString().slice(0,10);
+              try { const id=await callRpc("zuri_request_booking",{p_request_id:crypto.randomUUID(),p_arrival:start,p_departure:end,p_guests:2,p_room:"garden",p_contact:"router-guest@example.invalid"}); result.textContent="Imepokelewa: "+id; }
+              catch(e){result.textContent=e.code}
+            };
+            document.querySelector("#staff-only").onclick=async()=>{try { await callRpc("zuri_desk",{p_offset:0},{accessToken:user});result.textContent="Unexpected access"; }catch(e){result.textContent=e.code;}};
+          `,
+        },`export const SUPABASE_URL=${missing?"null":JSON.stringify(fixtureOrigin)};export const SUPABASE_ANON_KEY=${missing?"null":JSON.stringify(apiKey)};`);
+        const response=serveProjectFiles(bridgeFiles,requestUrl.pathname.replace(/^\/bridge(?:-missing)?\//,""),{sandboxed:true,cache:"no-store"});
+        res.writeHead(response.status,Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
         return;
       }
       const missing = requestUrl.pathname.startsWith("/missing/");
@@ -211,6 +232,27 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     assert.equal((await page.locator("#stay-estimate").textContent())!.trim(),"");
     assert.equal(calls.length,0);
     assert.equal((await rows()).length,0);
+  });
+
+  await t.test("managed router in sandboxed browser saves to PostgreSQL, fails without binding, and denies nonstaff", async () => {
+    await reset();
+    await page.goto(fixtureOrigin+"/bridge-missing/");
+    await page.locator("#book").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent==="backend_not_connected");
+    assert.equal(calls.length,0);
+    await page.goto(fixtureOrigin+"/bridge/");
+    await page.locator("#book").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent?.startsWith("Imepokelewa:"));
+    const receipt=(await page.locator("#result").textContent())!.split(": ")[1];
+    assert.equal((await rows())[0].request_id,receipt);
+    assert.equal((await rows())[0].contact,"router-guest@example.invalid");
+    await page.reload();
+    await page.locator("#staff-only").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent==="access_denied");
+    assert.deepEqual(await rows(),[{request_id:receipt,contact:"router-guest@example.invalid"}]);
+    const served=(await page.request.get(fixtureOrigin+"/bridge/kikoa.router.js"));
+    assert.match(await served.text(), /SUPABASE_ANON_KEY/);
+    assert.doesNotMatch(await served.text(), /SUPABASE_SERVICE_ROLE_KEY|OPENAI_API_KEY|PRIVATE OWNER SETUP CODE/);
   });
 
   await t.test("exact public CSP permits modules and RPC while a rapid double submit stores one normalized request", async () => {

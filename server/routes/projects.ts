@@ -19,9 +19,11 @@ import { enqueueJob, triggerWorker } from "../jobs.ts";
 import { getSetting } from "../settings.ts";
 import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
-import { runStaticChecks, summarize } from "../engine/qa.ts";
+import { manualAcceptanceChecks, runStaticChecks, summarize } from "../engine/qa.ts";
 import { templateExportFiles, templateFileContent } from "../engine/template-export.ts";
-import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
+import { needsBrowserRouter, withBrowserRuntime } from "../infra/browser-router.ts";
+import { browserDbModule } from "../infra/browser-db-config.ts";
+import { RESERVED_CONFIG, RESERVED_ROUTER, profileById } from "../engine/registry.ts";
 import { attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
 import { resolveReferences } from "../attachments.ts";
 import { attachmentPath, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../src/lib/attachment-limits.ts";
@@ -461,7 +463,7 @@ projectRoutes.put("/projects/:id/files", async (c) => {
   const limits = await getSetting("ai.limits");
   const res = await asUser(u.id, async (tx) => {
     const { project,level } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    if (normalizePath(input.path) === RESERVED_CONFIG) throw bad("kikoa.config.js is managed by KIKOA.");
+    if ([RESERVED_CONFIG, RESERVED_ROUTER].includes(normalizePath(input.path))) throw bad("This backend file is managed by KIKOA.");
     const path=normalizePath(input.path);
     await tx.execute(sql`select id from projects where id=${project.id} for update`);
     const active=await tx.select({id:jobRuns.id}).from(jobRuns).where(and(eq(jobRuns.projectId,project.id),inArray(jobRuns.status,["queued","running"]))).limit(1);
@@ -486,6 +488,7 @@ projectRoutes.put("/projects/:id/files", async (c) => {
 projectRoutes.delete("/projects/:id/files", async (c) => {
   const u = userOf(c);
   const path = normalizePath(c.req.query("path") ?? "");
+  if ([RESERVED_CONFIG, RESERVED_ROUTER].includes(normalizePath(path))) throw bad("This backend file is managed by KIKOA.");
   const limits = await getSetting("ai.limits");
   await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
@@ -533,6 +536,7 @@ projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), as
     const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
     const files = await filesMap(tx, project.id);
     const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []), requirements: spec?.status === "approved" ? spec.requirements : undefined });
+    checks.push(...manualAcceptanceChecks(spec));
     const s = summarize(checks);
     const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();
     return row;
@@ -590,7 +594,10 @@ projectRoutes.post("/projects/:id/github", rateLimit("github", 6, 60_000), async
   });
   if (!Object.keys(files).length) throw bad("The project has no files yet.");
   let exportedFiles: Record<string, string>;
-  try { exportedFiles = templateExportFiles(files); }
+  try {
+    exportedFiles = templateExportFiles(files);
+    if (needsBrowserRouter(files)) exportedFiles = withBrowserRuntime(exportedFiles, browserDbModule(null));
+  }
   catch { throw bad("A private owner setup code appears in an export filename. Rename that file before syncing."); }
   const r = await syncToGitHub(u.id, { repo: input.repo, files: exportedFiles, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
   await asSystem((tx) => tx.update(projects).set({ settings: { ...(project.settings as any), github: { repo: r.repo, lastSha: r.sha, syncedAt: new Date().toISOString() } } }).where(eq(projects.id, project.id)));

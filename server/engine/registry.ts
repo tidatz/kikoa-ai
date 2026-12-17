@@ -55,6 +55,7 @@ export function availableProfiles(connected: string[]) {
 
 /** Reserved file written by KIKOA (never by the AI) with the browser-safe database config. */
 export const RESERVED_CONFIG = "kikoa.config.js";
+export const RESERVED_ROUTER = "kikoa.router.js";
 
 
 // Do not charge for building a frontend substitute for a backend request.
