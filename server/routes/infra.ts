@@ -1,5 +1,6 @@
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "../infra/project-connectors.ts";
 import { Hono } from "hono";
+import { getCookie,setCookie,deleteCookie } from "hono/cookie";
 import { z } from "zod";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
@@ -21,7 +22,9 @@ import { prepareMigrationPlan } from "../infra/migration-guard.ts";
 import { DEPLOY_PROVIDERS, availableProfiles, TECH_PROFILES } from "../engine/registry.ts";
 import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../infra/deploy.ts";
 import { ZURI_SCHEMA_CHECK, zuriSchemaResult } from "../infra/zuri-readiness.ts";
-import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
+import { supabase, INTROSPECT_SQL, managementToken, projectRequest } from "../infra/supabase.ts";
+import { beginSupabaseConsent,exchangeSupabaseConsent,oauthConfig,oauthDevelopmentGrant,saveOAuthDevelopmentGrant,
+  verifySupabaseConsent,OAUTH_COOKIE,OAUTH_TTL } from "../infra/supabase-oauth.ts";
 import { verifyDatabase } from "../worker.ts";
 import { sandboxStatus } from "../infra/sandbox.ts";
 import { backendReasons } from "../../src/lib/backend-permission.ts";
@@ -237,7 +240,7 @@ infraRoutes.get("/projects/:id/zuri-development-readiness", rateLimit("zuri-dev-
   if (!ready.binding || !ready.config || ready.error) {
     return ok(c, { ...zuriSchemaResult(null), stage: "configuration", detail: ready.error ?? "Connect a dedicated development database first." });
   }
-  const rows = await supabase.queryReadOnly(u.id, ready.binding.projectRef, ZURI_SCHEMA_CHECK);
+  const rows = await supabase.queryReadOnly(u.id, ready.binding.projectRef, ZURI_SCHEMA_CHECK,{projectId:project.id,environment:"development"});
   return ok(c, { ...zuriSchemaResult(rows), stage: "schema" });
 });
 
@@ -260,6 +263,47 @@ async function guidedPlan(tx: Tx, userId: string, projectId: string, specId: str
   return project;
 }
 
+const OAuthCookieOptions = {httpOnly:true,secure:true,sameSite:"Lax" as const,path:"/"};
+
+infraRoutes.get("/projects/:id/supabase-oauth/status", rateLimit("supabase-oauth-status", 25, 60_000), async c=>{
+  const u=userOf(c), projectId=c.req.param("id");
+  await asUser(u.id,tx=>projectFor(tx,u.id,projectId,"admin"));
+  const cfg=oauthConfig();
+  if(!cfg || origin(c)!==cfg.origin)return ok(c,{enabled:false});
+  const grant=await oauthDevelopmentGrant(u.id,projectId);
+  return ok(c,{enabled:true,...(grant ? {grant:{projectRef:grant.projectRef,name:grant.name}} : {})});
+});
+
+infraRoutes.post("/projects/:id/supabase-oauth/start",rateLimit("supabase-oauth-start",8,60_000),async c=>{
+  const u=userOf(c),projectId=c.req.param("id"),cfg=oauthConfig();
+  if(!cfg || cfg.origin!==origin(c))throw conflict("Supabase OAuth is not enabled on this site.");
+  const {specId}=await body(c,z.object({specId:z.string().uuid()}).strict());
+  await asUser(u.id,tx=>guidedPlan(tx,u.id,projectId,specId));
+  const attempt=await beginSupabaseConsent(cfg,{userId:u.id,projectId,specId});
+  setCookie(c,OAUTH_COOKIE,attempt.cookie,{...OAuthCookieOptions,maxAge:OAUTH_TTL});
+  return ok(c,{authorizationUrl:attempt.authorizationUrl});
+});
+
+infraRoutes.get("/supabase-oauth/callback",rateLimit("supabase-oauth-callback",12,60_000),async c=>{
+  const u=userOf(c),cfg=oauthConfig(), here=origin(c);
+  const cookie=getCookie(c,OAUTH_COOKIE);
+  deleteCookie(c,OAUTH_COOKIE,OAuthCookieOptions);
+  c.header("Referrer-Policy","no-referrer");
+  if(!cfg || cfg.origin!==here)return c.redirect("/build?supabaseOAuth=error",303);
+  const attempt=await verifySupabaseConsent(cookie,c.req.query("state"),u.id,here);
+  if(!attempt)return c.redirect("/build?supabaseOAuth=error",303);
+  const workspace=`/app/projects/${attempt.projectId}?supabaseOAuth=`;
+  if(c.req.query("error"))return c.redirect(workspace+"denied",303);
+  try {
+    await asUser(u.id,tx=>guidedPlan(tx,u.id,attempt.projectId,attempt.specId));
+    const grant=await exchangeSupabaseConsent(cfg,c.req.query("code")??"",attempt.verifier);
+    const project=await confirmProviderResource({secret:{token:grant.accessToken},config:{}},"supabase",grant.projectRef);
+    await asUser(u.id,tx=>guidedPlan(tx,u.id,attempt.projectId,attempt.specId));
+    await saveOAuthDevelopmentGrant(u.id,attempt.projectId,grant,{projectRef:project.id,name:project.name,specId:attempt.specId,oauthClientId:cfg.clientId});
+    return c.redirect(workspace+"granted",303);
+  } catch { return c.redirect(workspace+"error",303); }
+});
+
 infraRoutes.post("/projects/:id/backend-permission", rateLimit("backend-permission", 8, 60_000), async c => {
   const u = userOf(c);
   const { specId, projectRef, grant } = await body(c, guidedBody);
@@ -267,13 +311,14 @@ infraRoutes.post("/projects/:id/backend-permission", rateLimit("backend-permissi
   await asUser(u.id, tx => guidedPlan(tx, u.id, id, specId));
 
   // No failed slot is reserved, and no privileged provider key is written to KIKOA.
-  const cred = await connectorCredential(u.id, "supabase");
+  const {token}=await managementToken(u.id,projectRef,{projectId:id,environment:"development"});
+  const cred={secret:{token},config:{}};
   let verified: Awaited<ReturnType<typeof inspectDevelopmentTarget>>;
   try {
     verified = await inspectDevelopmentTarget(projectRef, {
       confirmTarget: ref => confirmProviderResource(cred, "supabase", ref),
-      readKeys: ref => supabase.maskedApiKeys(u.id, ref),
-      probe: ref => supabase.queryReadOnly(u.id, ref, "select 1 as ok"),
+      readKeys: ref => projectRequest(ref,"keys",token),
+      probe: ref => projectRequest(ref,"query",token,{query:"select 1 as ok",read_only:true}),
     });
   } catch {
     throw bad("Could not verify that Supabase project. Check access or choose another development project. Nothing was connected.");
@@ -419,10 +464,10 @@ infraRoutes.get("/databases/:id", async (c) => {
   let schema: any = null, health: any = null, backups: any = null, error: string | null = null;
   if (d.status === "active") {
     try {
-      const [r] = await supabase.query(u.id, d.externalRef!, INTROSPECT_SQL);
+      const [r] = await supabase.queryReadOnly(u.id,d.externalRef!,INTROSPECT_SQL,d);
       schema = r?.schema ?? null;
-      health = await supabase.health(u.id, d.externalRef!).catch(() => null);
-      backups = await supabase.backups(u.id, d.externalRef!).catch((e: Error) => ({ error: e.message }));
+      health = await supabase.health(u.id, d.externalRef!,d).catch(() => null);
+      backups = await supabase.backups(u.id, d.externalRef!,d).catch((e: Error) => ({ error: e.message }));
     } catch (e) { error = (e as Error).message; }
   }
   const { secretsEnc, ...safe } = d;
@@ -653,7 +698,7 @@ infraRoutes.delete("/domains/:id", async (c) => {
 infraRoutes.get("/integrations", async (c) => {
   const u = userOf(c);
   const rows = await asUser(u.id, (tx) => tx.select().from(integrations).where(eq(integrations.ownerId, u.id)));
-  return ok(c, rows.map(publicIntegration));
+  return ok(c, rows.filter((row:typeof integrations.$inferSelect)=>!row.provider.startsWith("supabase-oauth-dev:")).map(publicIntegration));
 });
 
 const CredSchemas: Record<string, z.ZodTypeAny> = {

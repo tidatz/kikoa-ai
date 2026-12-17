@@ -21,7 +21,8 @@ import { applyOps, filesMap } from "./engine/files.ts";
 import { RESERVED_CONFIG, profileById } from "./engine/registry.ts";
 import { sandbox } from "./infra/sandbox.ts";
 import { deployToNetlify, deployToVercel, verifyUrl, type Artifact } from "./infra/deploy.ts";
-import { supabase } from "./infra/supabase.ts";
+import { supabase, managementToken, projectRequest } from "./infra/supabase.ts";
+import { inspectDevelopmentTarget } from "./infra/guided-database.ts";
 import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
 import { getSetting } from "./settings.ts";
 import { entitlements } from "./billing/entitlements.ts";
@@ -371,6 +372,20 @@ async function runDbProvision(job: JobRow) {
 /** Fetches keys and runs a live query. Only then is the database marked active. */
 export async function verifyDatabase(userId: string, databaseId: string) {
   const [db] = await asSystem((tx) => tx.select().from(databases).where(eq(databases.id, databaseId)));
+  if (db.environment==="development") {
+    const credential=await managementToken(userId,db.externalRef!,db);
+    if (credential.scoped) {
+      const verified=await inspectDevelopmentTarget(db.externalRef!,{
+        confirmTarget:ref=>confirmProviderResource({secret:{token:credential.token},config:{}},"supabase",ref),
+        readKeys:ref=>projectRequest(ref,"keys",credential.token),
+        probe:ref=>projectRequest(ref,"query",credential.token,{query:"select 1 as ok",read_only:true}),
+      });
+      await asSystem(tx=>tx.update(databases).set({...verified,status:"active",lastError:null,updatedAt:new Date()})
+        .where(and(eq(databases.id,db.id),eq(databases.externalRef,db.externalRef!))));
+      await writeConfigFile(db.projectId);
+      return {verified:true};
+    }
+  }
   const keys: any[] = await supabase.apiKeys(userId, db.externalRef!);
   const anon = keys.find((k) => k.name === "anon")?.api_key;
   const service = keys.find((k) => k.name === "service_role")?.api_key;
@@ -424,7 +439,7 @@ async function runDbMigrate(job: JobRow) {
     },
     pending: (migration) => save(migration, "pending"),
     stage: (migration) => setStage(job.id, "migrate", 50, `Applying ${migration.name}`),
-    execute: (migration, payload) => supabase.query(job.userId, payload.databaseRef, migration.sql),
+    execute: (migration, payload) => supabase.query(job.userId,payload.databaseRef,migration.sql,{projectId:payload.projectId,environment:payload.environment}),
     applied: (migration) => save(migration, "applied"),
     failed: (migration, error) => save(migration, "failed", error.message),
   });

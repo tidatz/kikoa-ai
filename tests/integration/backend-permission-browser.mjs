@@ -38,6 +38,7 @@ test("workspace requests exact Development permission and verifies it without as
           access:viewer?"read":"admin",files:[],jobs:[],versions:[],databases:connected?[{id:"dev",environment:"development",status:"active"}]:[],
           spec:{id:specId,status:"draft",version:1,brief:{entryMaxCoins:9},requirements:{summary:"Bookings",auth:{required:!staticOnly},data:{persistenceRequired:!staticOnly}},
             architecture:{techProfile:staticOnly?"static-web":"static-supabase",database:{required:!staticOnly}}}});
+        if(p.endsWith("/supabase-oauth/status"))return ok({enabled:false});
         if(p==="/api/integrations")return ok(authorized?[{provider:"supabase",status:"connected"}]:[]);
         if(p.endsWith("/connectors/supabase/resources")){loads++;return ok({resources:[
           {id:"zyxwvutsrqponmlkjihg",name:"Other"}, {id:ref,name:"Mwangaza Dev"}]});}
