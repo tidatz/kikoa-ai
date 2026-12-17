@@ -1,3 +1,4 @@
+import { runProjectImage } from "./ai/project-image-job.ts";
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
 import { browserDbModule } from "./infra/browser-db-config.ts";
@@ -29,7 +30,7 @@ export async function runJob(jobId: string) {
   const job = await claimJob(jobId);
   if (!job) return;
   try {
-    const handler = ({ plan: runPlan, build: runBuild, modify: runModify, deploy: runDeploy, sandbox: runSandbox, db_provision: runDbProvision, db_migrate: runDbMigrate, template_runtime_deploy: runTemplateRuntimeDeployJob } as Record<string, (j: JobRow) => Promise<any>>)[job.kind];
+    const handler = ({ plan: runPlan, build: runBuild, modify: runModify, deploy: runDeploy, sandbox: runSandbox, db_provision: runDbProvision, db_migrate: runDbMigrate, template_runtime_deploy: runTemplateRuntimeDeployJob, project_image: runProjectImage } as Record<string, (j: JobRow) => Promise<any>>)[job.kind];
     if (!handler) throw new Error(`Unknown job kind ${job.kind}`);
     const out = await handler(job);
     if (out && out.ok === false) await finishJob(job, { ok: false, output: out, error: out.error ?? "Checks failed" });

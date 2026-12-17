@@ -1,3 +1,5 @@
+import { imagePathValid } from "../ai/project-image.ts";
+
 // Rank paths deterministically. Large edits can proceed even when retrieval is unavailable.
 export function rankPaths(files: Record<string,string>, request:string) {
   const words = new Set(request.toLowerCase().match(/[\p{L}\d_-]{3,}/gu) ?? []);
@@ -20,6 +22,11 @@ export function fileContext(files:Record<string,string>,paths:string[],request:s
   let remaining=limit;
   const ordered=[...new Set(paths)].filter(p=>Object.hasOwn(files,p));
   for(const [index,p] of ordered.entries()){
+    if (imagePathValid(p)) {
+      const hint = "--- " + p + " (generated image asset; reference this path, do not rewrite) ---";
+      if (hint.length <= remaining) { included.push(hint); remaining -= hint.length; }
+      continue;
+    }
     const content=files[p],full="--- "+p+" ---\n"+content;
     if(full.length<=remaining){
       included.push(full);remaining-=full.length;continue;

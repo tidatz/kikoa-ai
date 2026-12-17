@@ -1,3 +1,4 @@
+import { imageDownload, imagePathValid, imagePilotSlot, supportedImageProject } from "../ai/project-image.ts";
 import { modes, resolveMode } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
 import { createHash } from "node:crypto";
@@ -37,6 +38,7 @@ const origin = (c: any) => new URL(c.req.url).origin;
 const idem = (c: any) => c.req.header("idempotency-key")?.slice(0, 80) ?? null;
 const stableUuid = (hex: string) => hex.replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5");
 const publicJob = (job: typeof jobRuns.$inferSelect) => {
+  if (job.kind === "project_image") return { ...job, input: {} };
   const { attachmentKeys, ...visibleInput } = (job.input ?? {}) as Record<string, unknown>;
   return { ...job, input: visibleInput };
 };
@@ -233,7 +235,7 @@ projectRoutes.get("/projects/:id", async (c) => {
       ? await tx.select().from(tasks).where(eq(tasks.jobId, (activeJob ?? jobs.find((j: any) => j.kind === "build")).id)).orderBy(asc(tasks.seq)) : [];
     const spec2 = spec ? { ...spec, brief: { ...(spec.brief as any), images: undefined, documents: undefined, attachmentKeys: undefined,
       imageCount: (spec.brief as any).imageCount ?? ((spec.brief as any).images ?? []).length } } : null;
-    return { project, access: level, spec: spec2, jobs: jobs.map(publicJob), activeJob: activeJob ? publicJob(activeJob) : null, tasks: jobTasks, files, versions, latestTest: latestTest ?? null, databases: dbs, profile: profileById(project.techProfile) };
+    return { project, access: level, imagePilot: level === "admin" && project.ownerId === u.id && supportedImageProject(project.techProfile) && Boolean(imagePilotSlot(u.id, project.id, origin(c))), spec: spec2, jobs: jobs.map(publicJob), activeJob: activeJob ? publicJob(activeJob) : null, tasks: jobTasks, files, versions, latestTest: latestTest ?? null, databases: dbs, profile: profileById(project.techProfile) };
   });
   return ok(c, data);
 });
@@ -437,6 +439,56 @@ projectRoutes.post("/jobs/:jobId/resume", async (c) => {
 });
 
 /* ---------------------------------------------------------------- files, checkpoints, preview */
+
+projectRoutes.post("/projects/:id/images", bodyLimit({ maxSize: 6_000 }), rateLimit("project-image", 4, 60_000), async (c) => {
+  const u = userOf(c);
+  const projectId = c.req.param("id");
+  const slot = imagePilotSlot(u.id, projectId, origin(c));
+  if (!slot) throw notFound("Image generation");
+  const input = await body(c, z.object({
+    prompt: z.string().trim().min(8).max(1000),
+    shape: z.enum(["square", "landscape", "portrait"]),
+    confirm: z.literal(true),
+  }).strict());
+  const idempotencyKey = "kikoa-image-pilot-slot:" + createHash("sha256").update(JSON.stringify([u.id, projectId, slot])).digest("hex");
+  const prior = await asUser(u.id, async tx => {
+    const { project } = await projectFor(tx, u.id, projectId, "admin");
+    if (project.ownerId !== u.id || !supportedImageProject(project.techProfile)) throw forbidden("Image pilot is available only to the selected web project owner.");
+    const [existing] = await tx.select({ id: jobRuns.id }).from(jobRuns).where(and(
+      eq(jobRuns.userId, u.id), eq(jobRuns.projectId, projectId), eq(jobRuns.kind, "project_image"), eq(jobRuns.idempotencyKey, idempotencyKey)));
+    return existing;
+  });
+  if (prior) return ok(c, { jobId: prior.id, duplicate: true }, 202);
+  const { job, duplicate } = await enqueueJob({
+    userId: u.id, projectId, kind: "project_image", idempotencyKey, input: { prompt: input.prompt, shape: input.shape, slot, origin: origin(c) },
+    coins: 0, reason: "One approved image pilot", origin: origin(c),
+    beforeTrigger: async (jobId, tx) => {
+      await tx.execute(sql`select id from projects where id=${projectId} for update`);
+      const [active] = await tx.select({ id: jobRuns.id }).from(jobRuns).where(and(
+        eq(jobRuns.projectId, projectId), inArray(jobRuns.status, ["queued", "running"]), sql`${jobRuns.id} <> ${jobId}`)).limit(1);
+      if (active) throw conflict("Wait for the current project job to finish.");
+    },
+  });
+  if (job.kind !== "project_image" || job.projectId !== projectId) throw conflict("Image pilot state does not match this project.");
+  return ok(c, { jobId: job.id, duplicate }, 202);
+});
+
+projectRoutes.get("/projects/:id/images/content", async (c) => {
+  const u = userOf(c), path = c.req.query("path") ?? "";
+  if (!imagePathValid(path)) throw notFound("Image");
+  const content = await asUser(u.id, async tx => {
+    const { project } = await projectFor(tx, u.id, c.req.param("id"));
+    const [file] = await tx.select({ content: projectFiles.content }).from(projectFiles)
+      .where(and(eq(projectFiles.projectId, project.id), eq(projectFiles.path, path)));
+    return file?.content;
+  });
+  const bytes = content && imageDownload(content);
+  if (!bytes) throw notFound("Image");
+  return new Response(new Uint8Array(bytes), { headers: {
+    "Content-Type": "image/webp", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": (c.req.query("download") === "1" ? "attachment" : "inline") + '; filename="' + path.split("/").at(-1)!.replace(".svg", ".webp") + '"',
+  } });
+});
 
 projectRoutes.get("/projects/:id/files/content", async (c) => {
   const u = userOf(c);

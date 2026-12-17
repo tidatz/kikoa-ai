@@ -1,3 +1,4 @@
+import { imagePathValid } from "../ai/project-image.ts";
 import { completeBlocks, schedule, conciseRequest } from "../ai/policy.ts";
 import { ensureViewport, fileContext, rankPaths, limitedOutput } from "./context.ts";
 import { socialFeatures, socialGuidance, requireSocialBackend } from "./social.ts";
@@ -175,6 +176,7 @@ async function engineerCall(job: JobRow, project: Project, instruction: string, 
     throw new Error("Malformed file instructions. No partial edits were saved.");
   }
   if (!ops.length) throw new Error("The engineer returned no file changes.");
+  if (ops.some(op => imagePathValid(normalizePath(op.path)))) throw new Error("Generated images must be referenced by path, not modified by the code generator.");
   const results = await asSystem(async (tx) => {
     if (job.kind === "modify" || job.kind === "build") {
       await tx.execute(sql`select id from projects where id=${project.id} for update`);

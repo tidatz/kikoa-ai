@@ -1,3 +1,4 @@
+import { ProjectImages } from "./ProjectImages";
 import "./Modes.css";
 import { modes, resolveMode, type Mode } from "../../lib/message-mode";
 import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
@@ -226,6 +227,8 @@ function WorkspaceView({ id }: { id?: string }) {
       <div className="workspace-grid" data-tab={mobileTab}>
         <section className="workspace-files" id="workspace-panel-files" role="region" aria-label="Project files">
           <div className="workspace-mobile-actions"><strong>Project files</strong><Button size="sm" variant="outline" aria-label="Project settings" onClick={() => setSettingsOpen(true)}><Settings2 className="size-4" aria-hidden="true" /> Settings</Button></div>
+          <ProjectImages key={project.id} projectId={project.id} files={files} jobs={data.jobs ?? []}
+            pilot={data.imagePilot === true} busy={busy} onChange={reload} />
           <LeftPanel data={data} onOpen={setOpenFile} />
         </section>
         <section className="workspace-chat" id="workspace-panel-chat" role="region" aria-label="Project chat">
