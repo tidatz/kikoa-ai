@@ -17,6 +17,8 @@ import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, Stat
 
 import "./Workspace.css";
 import { RuntimeGuide } from "./RuntimeGuide";
+import { BackendPermission } from "./BackendPermission";
+import { backendReasons } from "../../lib/backend-permission";
 
 
 
@@ -153,7 +155,7 @@ function WorkspaceView({ id }: { id?: string }) {
   const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
   const job = useJobStream(activeJobId, onDone);
   const waitingForFirstBuild = data?.project.status === "plan_ready" && !activeJobId &&
-    typeof data?.spec?.brief?.entryMaxCoins === "number" && !data?.spec?.requirements?.clarifications?.length;
+    typeof data?.spec?.brief?.entryMaxCoins === "number" && !data?.spec?.requirements?.clarifications?.length && !backendReasons(data?.spec).length;
   useEffect(() => {
     if (!waitingForFirstBuild) return;
     const timer = setInterval(() => { reload(); reloadMsgs(); }, 2000);
@@ -237,7 +239,7 @@ function WorkspaceView({ id }: { id?: string }) {
         </section>
         <section className="workspace-chat" id="workspace-panel-chat" role="region" aria-label="Project chat">
           <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
-            connectorContext={connectorContext} preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
+            connectorContext={connectorContext} backendEligible={!!me?.features.includes("database")} swUI={sw} onBackendConnected={() => { reload(); reloadPreview(); }} preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
             onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
         </section>
         <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
@@ -310,7 +312,7 @@ function LeftPanel({ data, onOpen }: { data: any; onOpen: (p: string) => void })
 
 /* ---------------------------------------------------------------- center */
 
-function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab, connectorContext }: any) {
+function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab, connectorContext, backendEligible, swUI, onBackendConnected }: any) {
   const { project, spec } = data;
   const [text, setText] = useState("");
   useEffect(() => {
@@ -400,6 +402,9 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
         ))}
         {canPreview && !assistantPreview && previewCard()}
         {!messages.length && !hasFiles && !busy && !showPlan && <p className="workspace-chat-empty">Project messages and build updates will appear here.</p>}
+        {spec?.id && backendReasons(spec).length > 0 && <BackendPermission key={"backend-permission:" + spec.id} projectId={project.id} spec={spec}
+          development={data.databases?.find((d: any) => d.environment === "development")}
+          eligible={backendEligible} canAdmin={data.access === "admin"} sw={swUI} onConnected={onBackendConnected} />}
         {showPlan && <PlanCard key={spec.id} data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
         {(job || busy) && <Progress job={job} />}
         {!busy && lastJob?.status === "failed" && lastJob.kind === "build" && canWrite && (

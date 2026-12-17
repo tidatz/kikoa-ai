@@ -1,3 +1,4 @@
+import { backendReasons } from "../../src/lib/backend-permission.ts";
 import { completeBlocks, schedule, conciseRequest } from "../ai/policy.ts";
 import { ensureViewport, fileContext, rankPaths, limitedOutput } from "./context.ts";
 import { socialFeatures, socialGuidance, requireSocialBackend } from "./social.ts";
@@ -140,7 +141,7 @@ export async function runPlan(job: JobRow) {
     await tx.update(projects).set({ projectType: requirements.projectType ?? null, techProfile: architecture.techProfile, status: "plan_ready", statusDetail: null }).where(eq(projects.id, project.id));
   });
   const clar = (requirements.clarifications ?? []).length;
-  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — Review the assumptions before starting the build.` : ""}${!clar && typeof brief.entryMaxCoins === "number" ? "\n\nPreparing your first build." : "\n\nReview the plan and press **Start building** to continue."}`, job.id);
+  await assistantSay(project.id, `Plan ready. ${requirements.summary ?? ""}\n\nStack: ${profileById(architecture.techProfile).name}. ${architecture.tasks.length} implementation tasks planned.${clar ? `\n\n${clar} open question(s) — Review the assumptions before starting the build.` : ""}${!clar && backendReasons({ status: "draft", requirements, architecture }).length ? "\n\nThis plan needs a backend. Review the connection request in this workspace." : !clar && typeof brief.entryMaxCoins === "number" ? "\n\nPreparing your first build." : "\n\nReview the plan and press **Start building** to continue."}`, job.id);
   await appendMemory(project.id, `Plan v${spec.version} created (${architecture.techProfile}).`);
   return { specId: spec.id };
 }

@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
-  approvals, deployments, projects, projectVersions, databases, databaseMigrations, domains, dnsRecords, integrations,
+  approvals, deployments, projects, projectVersions, projectSpecs, databases, databaseMigrations, domains, dnsRecords, integrations,
   organizations, organizationMembers, profiles,
 } from "../../db/schema.ts";
 import { asSystem, asUser, type Tx } from "../db.ts";
@@ -23,6 +23,8 @@ import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../in
 import { ZURI_SCHEMA_CHECK, zuriSchemaResult } from "../infra/zuri-readiness.ts";
 import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
 import { verifyDatabase } from "../worker.ts";
+import { backendReasons } from "../../src/lib/backend-permission.ts";
+import { decideDevelopmentSlot, inspectDevelopmentTarget } from "../infra/guided-database.ts";
 import {
   apexOf, requiredRecords, routingTarget, verifyRecord, observe, cloudflareZone,
   planCloudflareChanges, applyCloudflareChanges,
@@ -223,6 +225,71 @@ infraRoutes.get("/supabase/organizations", async (c) => {
   const u = userOf(c);
   const orgs = await supabase.organizations(u.id);
   return ok(c, (orgs ?? []).map((o: any) => ({ id: o.id, name: o.name })));
+});
+
+// Explicit, plan-bound permission. Only an existing development resource is supported here.
+const guidedBody = z.object({ specId: z.string().uuid(), projectRef: z.string().regex(/^[a-z0-9]{20}$/),
+  grant: z.literal("attach-existing-development") }).strict();
+
+async function guidedPlan(tx: Tx, userId: string, projectId: string, specId: string) {
+  const { project } = await projectFor(tx, userId, projectId, "admin");
+  if (!hasFeature(await entitlements(tx, userId), "database")) throw payment("Database integration is included from the Starter package.");
+  const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
+  if (spec?.id !== specId || !backendReasons(spec as Parameters<typeof backendReasons>[0]).length)
+    throw conflict("This backend request no longer matches the current plan. Reload the project and review the request again.");
+  return project;
+}
+
+infraRoutes.post("/projects/:id/backend-permission", rateLimit("backend-permission", 8, 60_000), async c => {
+  const u = userOf(c);
+  const { specId, projectRef, grant } = await body(c, guidedBody);
+  const id = c.req.param("id");
+  await asUser(u.id, tx => guidedPlan(tx, u.id, id, specId));
+
+  // No failed slot is reserved, and no privileged provider key is written to KIKOA.
+  const cred = await connectorCredential(u.id, "supabase");
+  let verified: Awaited<ReturnType<typeof inspectDevelopmentTarget>>;
+  try {
+    verified = await inspectDevelopmentTarget(projectRef, {
+      confirmTarget: ref => confirmProviderResource(cred, "supabase", ref),
+      readKeys: ref => supabase.maskedApiKeys(u.id, ref),
+      probe: ref => supabase.queryReadOnly(u.id, ref, "select 1 as ok"),
+    });
+  } catch {
+    throw bad("Could not verify that Supabase project. Check access or choose another development project. Nothing was connected.");
+  }
+
+  const receipt = await asSystem(async tx => {
+    // System scope is needed to reject cross-project reuse without disclosing other owners' rows.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"dev-binding:" + projectRef}, 0))`);
+    await tx.execute(sql`select id from projects where id = ${id} for update`);
+    const project = await guidedPlan(tx, u.id, id, specId);
+    const rows = await tx.select({ id: databases.id, projectId: databases.projectId, environment: databases.environment,
+      externalRef: databases.externalRef, status: databases.status, verifiedAt: databases.verifiedAt,
+      hasSecrets: sql<boolean>`case when ${databases.projectId} = ${id} then ${databases.secretsEnc} is not null else false end`,
+    }).from(databases).where(sql`${databases.projectId} = ${id} or ${databases.externalRef} = ${projectRef}`).for("update");
+    const slot = decideDevelopmentSlot(rows, id, projectRef);
+    if (slot.action === "conflict") throw conflict("This database is already in use or this workspace already has a development database. No binding was changed.");
+    if (slot.action === "reuse") return { databaseId: slot.id, environment: "development", connectionVerified: true as const };
+
+    let databaseId: string;
+    if (slot.action === "recover") {
+      const [migration] = await tx.select({ id: databaseMigrations.id }).from(databaseMigrations)
+        .where(eq(databaseMigrations.databaseId, slot.id)).limit(1);
+      if (migration) throw conflict("The existing connection has migration history. No binding was changed.");
+      await tx.update(databases).set({ ...verified, externalRef: projectRef, status: "active", region: null, lastError: null, updatedAt: new Date() }).where(eq(databases.id, slot.id));
+      databaseId = slot.id;
+    } else {
+      const [db] = await tx.insert(databases).values({ ...verified, projectId: id, name: `kikoa-${project.slug}-dev`.slice(0, 60),
+        environment: "development", status: "active", externalRef: projectRef }).returning({ id: databases.id });
+      databaseId = db.id;
+    }
+    await recordInstantApproval(tx, { userId: u.id, projectId: id, kind: "backend_connection",
+      summary: "Connect the explicitly selected existing Supabase project for development only.",
+      payload: { specId, projectRef, databaseId, grant } });
+    return { databaseId, environment: "development", connectionVerified: true as const };
+  });
+  return ok(c, receipt);
 });
 
 infraRoutes.post("/projects/:id/databases", async (c) => {

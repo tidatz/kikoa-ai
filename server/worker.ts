@@ -1,3 +1,4 @@
+import { backendReasons } from "../src/lib/backend-permission.ts";
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
 import { withBrowserRuntime } from "./infra/browser-router.ts";
@@ -61,6 +62,10 @@ async function advanceEntryBuild(job: JobRow, specId: string) {
   const questions = (spec?.requirements as {clarifications?:unknown[]} | undefined)?.clarifications;
   if (questions?.length) {
     await addEvent(job.id, "review", "Review open questions before starting the build.");
+    return;
+  }
+  if (backendReasons(spec as Parameters<typeof backendReasons>[0]).length) {
+    await addEvent(job.id, "review", "Review the backend connection request in the workspace before starting the first build.");
     return;
   }
   const pricing = await getSetting("ai.pricing");
