@@ -72,5 +72,8 @@ export function assessPlannedProfile(
   if (chosen.id === "static-web" && needsBackend) {
     return { reason: "This project needs a backend for login, stored data or payments. A frontend-only build was not started. Use a full-stack plan with the required services." } as const;
   }
+  if (chosen.id === "vite-react" && needsBackend) {
+    return { reason: "React/Vite provides a frontend sandbox, not a verified full-stack deployment. No build was started. Choose the Supabase web profile for this backend, or explicitly revise the plan to frontend-only." } as const;
+  }
   return { id: chosen.id } as const;
 }

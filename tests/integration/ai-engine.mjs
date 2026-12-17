@@ -53,7 +53,32 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
    debug:block(["booking.js",files["booking.js"]]),
    review:"Jibu"
  }[route]};};
+ const goodFixture=globalThis.fixture;
+ let malformedArchitecture=0;
+ globalThis.fixture=async req=>{
+   if(req.route!=="architecture")return goodFixture(req);
+   malformedArchitecture++;
+   assert.equal(req.cacheable,malformedArchitecture===1);
+   return {text:JSON.stringify({techProfile:"static-supabase",tasks:[]})};
+ };
+ await assert.rejects(job("plan"),/valid architecture plan.*No build was started/);
+ assert.equal(malformedArchitecture,2);
+ const [failedPlan]=(await pg.query("select requirements,architecture from project_specs where id=$1",[specId])).rows;
+ assert.equal(failedPlan.requirements,null,"do not publish a half-complete plan");
+ assert.equal(failedPlan.architecture,null);
+ assert.equal((await pg.query("select status from projects where id=$1",[id])).rows[0].status,"planning");
+ assert.equal((await pg.query("select count(*)::int n from messages where project_id=$1",[id])).rows[0].n,0);
+ let malformedRequirements=0;
+ globalThis.fixture=async req=>{
+   if(req.route==="requirements" && !malformedRequirements++){
+     assert.equal(req.cacheable,true);
+     return {text:'{"summary": "booking", "auth":{"required":"true"}}'};
+   }
+   if(req.route==="requirements")assert.equal(req.cacheable,false);
+   return goodFixture(req);
+ };
  await job("plan");
+ assert.equal(malformedRequirements,2);
  await assert.rejects(job("build"),/approved/);
  await pg.exec("update project_specs set status='approved'");
  const build=await job("build");

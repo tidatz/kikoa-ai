@@ -1,6 +1,7 @@
 import { modes, resolveMode } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { changedPlanAnswers } from "../../src/lib/plan-answers.ts";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { bodyLimit } from "hono/body-limit";
@@ -300,10 +301,46 @@ projectRoutes.post("/projects/:id/plan", rateLimit("ai", 20, 60_000), async (c) 
   return ok(c, { jobId: job.id, specId: spec.id }, 202);
 });
 
+const planAnswersInput = z.array(z.string().trim().max(600)).max(50);
+projectRoutes.post("/projects/:id/specs/:specId/replan", rateLimit("ai", 20, 60_000), async c => {
+  const u = userOf(c), projectId = c.req.param("id"), currentSpecId = c.req.param("specId");
+  const input = await body(c, z.object({ answers:planAnswersInput, maxCoins:z.number().int().min(0) }).strict());
+  const pricing = await getSetting("ai.pricing");
+  if (input.maxCoins < pricing.plan) throw conflict("The re-planning price changed. Review the price before confirming.");
+  if (input.answers.join("").length > 6000) throw bad("Shorten your answers before re-planning.");
+  await asUser(u.id, tx=>projectFor(tx,u.id,projectId,"write"));
+  const specId = randomUUID();
+  const key = idem(c);
+  const {job,duplicate} = await enqueueJob({
+    userId:u.id,projectId,kind:"plan",input:{specId},coins:pricing.plan,reason:"Re-plan with confirmed answers",origin:origin(c),
+    idempotencyKey:key ? createHash("sha256").update(JSON.stringify(["clarification-replan",projectId,currentSpecId,input.answers,key])).digest("hex") : null,
+    beforeTrigger:async (_jobId,tx)=>{
+      await tx.execute(sql`select id from projects where id = ${projectId} for update`);
+      await projectFor(tx,u.id,projectId,"write");
+      const [current] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId,projectId))
+        .orderBy(desc(projectSpecs.version)).limit(1).for("update");
+      if (!current || current.id!==currentSpecId || current.status!=="draft" || !current.architecture)
+        throw conflict("Reload the current draft before re-planning.");
+      const questions = current.requirements?.clarifications ?? [];
+      if (questions.length !== input.answers.length) throw bad("Review every question before re-planning.");
+      const revised = changedPlanAnswers(questions,input.answers);
+      if (!revised.length) throw bad("No answers changed. You can approve the current plan.");
+      const brief = {...(current.brief as Record<string,unknown>)};
+      const prior = Array.isArray(brief.confirmedClarifications) ? brief.confirmedClarifications as {question:string;answer:string}[] : [];
+      brief.confirmedClarifications = [...new Map([...prior,...revised].map(a=>[a.question,a])).values()];
+      if (JSON.stringify(brief.confirmedClarifications).length > 12_000) throw bad("The accumulated clarification answers are too long. Start a clean plan in Settings.");
+      delete brief.entryMaxCoins;
+      await tx.update(projectSpecs).set({status:"superseded"}).where(eq(projectSpecs.id,current.id));
+      await tx.insert(projectSpecs).values({ id:specId, projectId, version:current.version+1, brief });
+    },
+  });
+  return ok(c,{jobId:job.id,specId:(job.input as {specId:string}).specId,duplicate}, duplicate ? 200 : 202);
+});
+
 projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
   const u = userOf(c);
   const input = c.req.header("content-type")?.includes("application/json")
-    ? await body(c,z.object({answers:z.array(z.string().trim().max(600)).max(50).optional()})) : {};
+    ? await body(c,z.object({answers:planAnswersInput.optional()})) : {};
   const spec = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
     await tx.execute(sql`select id from projects where id=${project.id} for update`);
@@ -316,6 +353,8 @@ projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
       if(input.answers?.some((a,i)=>a && a!==questions[i].answer))throw conflict("Already approved. Refresh to see the saved answers.");
       return s;
     }
+    if (changedPlanAnswers(questions,input.answers ?? []).length)
+      throw conflict("Your answers change this plan. Re-plan with these answers before building.");
     await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved")));
     const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date(), requirements }).where(eq(projectSpecs.id, s.id)).returning();
     return a;
@@ -328,8 +367,8 @@ projectRoutes.post("/projects/:id/build", rateLimit("ai", 20, 60_000), async (c)
   const pricing = await getSetting("ai.pricing");
   const { project, spec } = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    const [spec] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved"))).orderBy(desc(projectSpecs.version)).limit(1);
-    if (!spec) throw bad("Approve the plan before building.");
+    const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
+    if (!spec || spec.status !== "approved") throw bad("Approve the latest plan before building.");
     const ent = await entitlements(tx, u.id);
     const r: any = await tx.execute(sql`select count(*)::int n from job_runs where user_id = ${u.id} and status in ('queued','running')`);
     if (Number((r.rows ?? r)[0].n) >= ent.plan.maxConcurrentRuns) throw payment(`Your package allows ${ent.plan.maxConcurrentRuns} concurrent run(s). Wait for the current one to finish.`);

@@ -23,6 +23,7 @@ import { rollbackNetlify, attachPlatformAlias, detachPlatformAlias } from "../in
 import { ZURI_SCHEMA_CHECK, zuriSchemaResult } from "../infra/zuri-readiness.ts";
 import { supabase, INTROSPECT_SQL } from "../infra/supabase.ts";
 import { verifyDatabase } from "../worker.ts";
+import { sandboxStatus } from "../infra/sandbox.ts";
 import { backendReasons } from "../../src/lib/backend-permission.ts";
 import { decideDevelopmentSlot, inspectDevelopmentTarget } from "../infra/guided-database.ts";
 import {
@@ -36,6 +37,9 @@ import { randomToken, sha256 } from "../crypto.ts";
 import { getSetting } from "../settings.ts";
 import { rateLimit } from "../ratelimit.ts";
 import { audit } from "../audit.ts";
+import { reviewForPreview, reviewMarker, ReleaseReadinessError } from "../infra/application-release.ts";
+import { getReleasePreview, releaseCandidate } from "../infra/application-release-service.ts";
+import { REVIEW_CASES } from "../../src/lib/release-review.ts";
 
 type Env = { Variables: { user: AuthUser } };
 export const infraRoutes = new Hono<Env>();
@@ -46,7 +50,9 @@ const origin = (c: any) => new URL(c.req.url).origin;
 infraRoutes.get("/capabilities", async (c) => {
   const u = userOf(c);
   const rows = await asSystem((tx) => tx.select({ provider: integrations.provider, scope: integrations.scope, ownerId: integrations.ownerId, status: integrations.status }).from(integrations));
-  const connected = rows.filter((r: any) => r.status === "connected" && (r.scope === "platform" || r.ownerId === u.id)).map((r: any) => r.provider);
+  const connected = rows.filter((r: any) => r.status === "connected" && (r.scope === "platform" || r.ownerId === u.id))
+    .map((r: any) => r.provider).filter((provider:string)=>provider !== "vercel_sandbox");
+  if ((await sandboxStatus()).configured) connected.push("vercel_sandbox");
   return ok(c, {
     profiles: availableProfiles(connected),
     deployProviders: DEPLOY_PROVIDERS.map((d) => ({ ...d, available: !(d as any).planned && d.requires.every((r) => connected.includes(r)) })),
@@ -78,7 +84,10 @@ infraRoutes.get("/projects/:id/deployments", async (c) => {
 
 infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ provider: z.enum(["kikoa", "netlify", "vercel"]), environment: z.enum(["preview", "production"]), versionId: z.string().uuid().optional(), targetId: z.string().max(160).optional() }));
+  const input = await body(c, z.object({ provider: z.enum(["kikoa", "netlify", "vercel"]), environment: z.enum(["preview", "production"]),
+    versionId: z.string().uuid().optional(), targetId: z.string().max(160).optional(),
+    review: z.object({ previewId: z.string().uuid(), cases: z.array(z.enum(REVIEW_CASES.map(check=>check.id))).length(REVIEW_CASES.length) }).strict().optional(),
+  }));
   const targetProvider = input.provider;
   if (input.targetId) {
     if (targetProvider === "kikoa") throw bad("KIKOA Hosting does not accept an external destination.");
@@ -102,11 +111,22 @@ infraRoutes.post("/projects/:id/deployments", rateLimit("deploy", 10, 60_000), a
       ? (await tx.select().from(projectVersions).where(and(eq(projectVersions.id, input.versionId), eq(projectVersions.projectId, project.id))))[0]
       : await latestVersion(tx, project.id);
     if (!version) throw bad("Build the project first; there is no checkpoint to deploy.");
+    const logs = [`${new Date().toISOString()} Deployment requested for checkpoint #${version.number}`];
+    try {
+      const candidate = await releaseCandidate(tx, project, version, input.environment === "production");
+      if (input.environment === "production" && candidate.required) {
+        await projectFor(tx, u.id, project.id, "admin");
+        if (!input.review) throw new ReleaseReadinessError("A project owner or admin must record the workflow checks on a matching backend preview before production.");
+        const p = await getReleasePreview(tx, project.id, input.review.previewId);
+        logs.push(reviewMarker(reviewForPreview(p, { actorId:u.id, projectId:project.id, versionId:version.id,
+          content:candidate.fingerprint, provider:input.provider }, input.review.cases)));
+      }
+    } catch (e) { if (e instanceof ReleaseReadinessError) throw conflict(e.message); throw e; }
     const [d] = await tx.insert(deployments).values({ projectId: project.id, userId: u.id, versionId: version.id, provider: input.provider, environment: input.environment, status: "checking", providerSiteId: target?.id,
-      logs: [`${new Date().toISOString()} Deployment requested for checkpoint #${version.number}`] }).returning();
+      logs }).returning();
     if (input.environment === "production") {
-      const ap = await asSystem((stx) => createApproval(stx, { userId: u.id, projectId: project.id, kind: "production_deploy",
-        summary: `Publish "${project.name}" checkpoint #${version.number} to production on ${input.provider}${target ? ` → ${target.name} (${target.id})` : ""}`, payload: deploymentApprovalPayload(d) }));
+      const ap = await createApproval(tx, { userId: u.id, projectId: project.id, kind: "production_deploy",
+        summary: `Publish "${project.name}" checkpoint #${version.number} to production on ${input.provider}${target ? ` → ${target.name} (${target.id})` : ""}`, payload: deploymentApprovalPayload(d) });
       await tx.update(deployments).set({ approvalId: ap.id }).where(eq(deployments.id, d.id));
     }
     return d;

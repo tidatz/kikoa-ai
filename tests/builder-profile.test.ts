@@ -17,3 +17,8 @@ test("legitimate static and Supabase builds remain available", () => {
   assert.equal(assessPlannedProfile(profiles, "static-web", {}, {}).id, "static-web");
   assert.equal(assessPlannedProfile(profiles, "static-supabase", { auth: { required: true } }, {}).id, "static-supabase");
 });
+test("a React frontend sandbox is not represented as a full-stack runtime", () => {
+  const sandboxProfiles = availableProfiles(["vercel_sandbox"]);
+  assert.match(assessPlannedProfile(sandboxProfiles, "vite-react", {auth:{required:true}}, {}).reason ?? "", /Supabase web profile/);
+  assert.equal(assessPlannedProfile(sandboxProfiles, "vite-react", {}, {}).id, "vite-react");
+});

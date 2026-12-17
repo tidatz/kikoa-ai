@@ -192,8 +192,9 @@ function normalizePage(p: string) {
 }
 
 /** React is checked by its build, but its source still passes the same credential gate before execution/publishing. */
-export function deploymentChecks(files: Record<string, string>, profile: string): Check[] {
-  const checks = runStaticChecks(files, { profile });
+export function deploymentChecks(files: Record<string, string>, profile: string,
+  plan?: { pages?: {name:string;path?:string}[] } & Parameters<typeof backendSourceCheck>[3]): Check[] {
+  const checks = runStaticChecks(files, { profile, requiredPages: plan?.pages, requirements: plan });
   return profile === "vite-react" ? checks.filter(check => check.id === "security") : checks;
 }
 

@@ -1,3 +1,4 @@
+import { manualReviewFingerprint } from "./application-release.ts";
 import { userSecret } from "./integrations.ts";
 import { discoverResources, type ConnectorProvider, type Credential } from "./connector-client.ts";
 import { notFound, unavailable } from "../http.ts";
@@ -14,6 +15,8 @@ export async function confirmProviderResource(credential: Credential, provider: 
   return target;
 }
 
-export function deploymentApprovalPayload(dep: { id: string; versionId: string | null; provider: string; providerSiteId?: string | null }) {
-  return { deploymentId: dep.id, versionId: dep.versionId, provider: dep.provider, ...(dep.providerSiteId ? { targetId: dep.providerSiteId } : {}) };
+export function deploymentApprovalPayload(dep: { id: string; versionId: string | null; provider: string; providerSiteId?: string | null; logs?: unknown }) {
+  const review = manualReviewFingerprint(dep.logs);
+  return { deploymentId: dep.id, versionId: dep.versionId, provider: dep.provider,
+    ...(dep.providerSiteId ? { targetId: dep.providerSiteId } : {}), ...(review ? { manualBackendReview: review } : {}) };
 }

@@ -26,6 +26,8 @@ import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
 import { getSetting } from "./settings.ts";
 import { entitlements } from "./billing/entitlements.ts";
 import { audit } from "./audit.ts";
+import { readManualReview, previewMarker, productionMarker, productionFingerprint, reviewForPreview, ReleaseReadinessError } from "./infra/application-release.ts";
+import { getReleasePreview, releaseCandidate, releaseDatabase } from "./infra/application-release-service.ts";
 
 export async function runJob(jobId: string) {
   const job = await claimJob(jobId);
@@ -128,6 +130,12 @@ async function deployLog(id: string, line: string) {
   await asSystem((tx) => tx.update(deployments).set({ logs: [...(d.logs as string[]), `${new Date().toISOString()} ${line}`] }).where(eq(deployments.id, id)));
 }
 
+async function deployLogPreviewReceipt(id: string, marker: string) {
+  // Machine-readable receipts have no timestamp prefix; only workers write them.
+  const [row] = await asSystem(tx => tx.select({ logs:deployments.logs }).from(deployments).where(eq(deployments.id,id)));
+  await asSystem(tx => tx.update(deployments).set({ logs:[...(row.logs as string[]),marker] }).where(eq(deployments.id,id)));
+}
+
 async function runDeploy(job: JobRow) {
   const { deploymentId, origin } = job.input as any;
   const [dep] = await asSystem((tx) => tx.select().from(deployments).where(eq(deployments.id, deploymentId)));
@@ -145,20 +153,49 @@ async function runDeploy(job: JobRow) {
     return { ok: false, error: msg };
   };
 
-  const checkedDatabase = await checkedProjectDatabase(project.id, files, production ? "production" : "development", {
-    expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking", freshRuntimeCheck: true,
-  });
-  if (production && project.techProfile === "static-supabase" && !checkedDatabase.required && !checkedDatabase.config) {
-    return fail("Connect and verify a production database in Studio → Databases. The development database cannot be published.");
+  const authorizeRelease = async (admin: boolean) => asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, admin ? "admin" : "write"));
+  const validateRelease = async (expectedProduction?: string | null) => {
+    const { project: current } = await authorizeRelease(false);
+    const candidate = await asSystem(tx => releaseCandidate(tx, current, version, production));
+    const environment = production ? "production" : "development";
+    const observed = await checkedProjectDatabase(current.id, files, environment, {
+      expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking", freshRuntimeCheck: true,
+    });
+    if (production && observed.error) throw new ReleaseReadinessError(observed.error);
+    if (!candidate.required) {
+      if (production && readManualReview(dep.logs)) throw new ReleaseReadinessError("Backend requirements changed. Create a fresh preview and deployment.");
+      return { candidate, observed, database:null, config:observed.config };
+    }
+    const database = await releaseDatabase(current.id, files, environment, observed);
+    if (production) {
+      await authorizeRelease(true);
+      const review = readManualReview(dep.logs);
+      if (!review || review.actorId !== job.userId)
+        throw new ReleaseReadinessError("Record the manual workflow checks on a matching backend preview before production.");
+      const development = await releaseDatabase(current.id, files, "development");
+      const preview = await asUser(job.userId, tx => getReleasePreview(tx,current.id,review.previewId));
+      const matched = reviewForPreview(preview, {actorId:job.userId,projectId:current.id,versionId:version.id,
+        content:candidate.fingerprint,provider:dep.provider}, review.cases, development.fingerprint);
+      if (matched.content !== review.content || matched.development !== review.development)
+        throw new ReleaseReadinessError("The plan or preview database has changed since review.");
+      if (expectedProduction !== undefined && expectedProduction !== database.fingerprint)
+        throw new ReleaseReadinessError("The production database or migration history changed after checks. Start a new deployment.");
+    }
+    return { candidate, observed, database, config:database.config };
+  };
+  let release: Awaited<ReturnType<typeof validateRelease>>;
+  try {
+    release = await validateRelease(production && dep.status !== "checking" ? productionFingerprint(dep.logs) : undefined);
+  } catch (e) {
+    if (e instanceof ReleaseReadinessError) return fail(e.message);
+    throw e;
   }
-  if (production && checkedDatabase.error) return fail(checkedDatabase.error);
-  // Capture once; external artifacts use the same credentials whose database and migration identity passed checks.
-  const configModule = browserDbModule(checkedDatabase.config);
+  const configModule = browserDbModule(release.config);
   if (dep.status === "checking") {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
     await deployLog(dep.id, `Validating checkpoint #${version.number} (${version.fileCount} files)`);
     {
-      const checks = deploymentChecks(files, project.techProfile ?? "static-web");
+      const checks = deploymentChecks(files, project.techProfile ?? "static-web", release.candidate.spec?.requirements as Parameters<typeof deploymentChecks>[2]);
       const s = summarize(checks);
       await asSystem((tx) => tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, versionId: version.id, status: s.status, checks, summary: `Pre-deploy: ${s.summary}` }));
       await deployLog(dep.id, `Checks: ${s.summary}`);
@@ -167,9 +204,12 @@ async function runDeploy(job: JobRow) {
     if (production) {
       const [current] = await asSystem(tx => tx.select({ logs: deployments.logs }).from(deployments).where(eq(deployments.id, dep.id)));
       await asSystem((tx) => tx.update(deployments).set({ status: "awaiting_approval",
-        logs: checkedDatabase.binding ? [...(current.logs as string[]), zuriBindingLog(checkedDatabase.binding)] : current.logs,
+        logs: [...(current.logs as string[]), ...(release.observed.binding ? [zuriBindingLog(release.observed.binding)] : []),
+          ...(release.database ? [productionMarker(release.database.fingerprint)] : [])],
       }).where(eq(deployments.id, dep.id)));
-      await deployLog(dep.id, "Waiting for production approval. Browser workflows have not been automatically verified.");
+      await deployLog(dep.id, release.candidate.required
+        ? "Production checks passed. Project admin recorded manual workflow checks on the matching preview. Waiting for production approval."
+        : "Waiting for production approval. Browser workflows have not been automatically verified.");
       return { awaitingApproval: true };
     }
   } else if (dep.status === "awaiting_approval" || dep.status === "approved") {
@@ -188,13 +228,9 @@ async function runDeploy(job: JobRow) {
   await setStage(job.id, "deploy", 50, `Deploying to ${dep.provider}`);
   let url: string; let siteId: string | undefined; let deployId: string | undefined;
   const recheckPublication = async () => {
-    await asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, "write"));
-    if (production && checkedDatabase.required) {
-      const current = await checkedProjectDatabase(project.id, files, "production", {
-        expectedBinding: checkedDatabase.binding, requireBinding: true, freshRuntimeCheck: true,
-      });
-      if (current.error) throw new Error(current.error);
-    }
+    const recheck = await validateRelease(production ? release.database?.fingerprint : undefined);
+    if (recheck.candidate.fingerprint !== release.candidate.fingerprint || recheck.database?.fingerprint !== release.database?.fingerprint)
+      throw new ReleaseReadinessError("The project plan or database changed during deployment. Create a new deployment.");
   };
   try {
     if (dep.provider === "kikoa") {
@@ -229,6 +265,11 @@ async function runDeploy(job: JobRow) {
   if (!v.ok) {
     if (dep.provider === "kikoa") await asSystem((tx) => tx.update(deployments).set({ status: "failed" }).where(eq(deployments.id, dep.id)));
     return fail(`Deployed URL did not respond successfully (HTTP ${v.status}).`);
+  }
+  if (!production && release.database) {
+    try { await recheckPublication(); }
+    catch (e) { return fail((e as Error).message); }
+    await deployLogPreviewReceipt(dep.id, previewMarker(release.candidate.fingerprint, release.database.fingerprint));
   }
   await markLive(dep, production);
   if (dep.provider === "kikoa" && production) {
