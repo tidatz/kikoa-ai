@@ -112,6 +112,8 @@ test("backend architecture binds UI, executable operation, data and permissions 
   assert.throws(()=>readArchitecture(j({...candidate,authStrategy:"No login"}),3,true,true),/Supabase Auth strategy/);
   assert.throws(()=>readArchitecture(j({...candidate,database:{required:true,tables:[{name:"bookings",columns:["id"]}]}}),3,true,true),/access policies/);
   const edge={...contract,operation:{...contract.operation,kind:"edge",name:"booking-create",source:"supabase/functions/booking-create/index.ts"}};
-  assert.throws(()=>readArchitecture(j({...candidate,workflow:edge}),3,true,true),/Edge implementation/);
-  assert.equal(readArchitecture(j({...candidate,workflow:edge,tasks:[...candidate.tasks,{title:"Wire edge",files:[edge.operation.source]}]}),3,true,true).workflow?.operation.kind,"edge");
+  assert.throws(()=>readArchitecture(j({...candidate,workflow:edge,tasks:[...candidate.tasks,{title:"Wire edge",files:[edge.operation.source]}]}),3,true,true),/separately verified runtime/);
+  const backend = (name: string) => ({api:[{name,kind:"rpc"}]});
+  assert.throws(()=>readArchitecture(j({...candidate,backend:backend("a_different_rpc")}),3,true,true),/same RPC name/);
+  assert.equal(readArchitecture(j({...candidate,backend:backend("create_booking")}),3,true,true).workflow?.operation.name,"create_booking");
 });

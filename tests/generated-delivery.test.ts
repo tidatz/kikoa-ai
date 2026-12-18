@@ -51,3 +51,20 @@ test("task guidance preserves customer acceptance criteria without a new model c
   assert.match(context,/backend-enforced permissions/);
   assert.doesNotMatch(context,/\bnull\b/);
 });
+
+test("Zuri needs the exact approved operation on the approved page and in the approved migration",()=>{
+  const files=zuriBookingFiles("owner@example.invalid");
+  const source="supabase/migrations/0001_zuri_booking_requests.sql";
+  const name="zuri_request_booking";
+  const workflow={page:"index.html",operation:{kind:"rpc",name,source},table:"zuri_booking_requests"};
+  const gate=(candidate: Record<string,string>, w=workflow) =>
+    runStaticChecks(candidate,{...options,workflow:w}).find(x=>x.id==="backend_wiring");
+  assert.equal(gate(files)?.status,"passed");
+  assert.match(gate(files,{...workflow,page:"reception.html"})?.detail ?? "",/approved workflow page/);
+  assert.match(gate(files,{...workflow,table:"other_table"})?.detail ?? "",/other_table.*not declared/);
+  const client=Object.keys(files).find(p=>p.endsWith(".js")&&files[p].includes("/rest/v1/rpc/"+name))!;
+  const changed={...files,[client]:files[client].replace("/rest/v1/rpc/"+name,"/rest/v1/rpc/another_rpc"),
+    [source]:files[source]+"\ncreate function public.another_rpc() returns int language sql as $$ select 1 $$;"};
+  assert.match(gate(changed)?.detail ?? "",/must link a call to RPC zuri_request_booking/);
+  assert.match(gate({...files,[source]:"-- no definition","supabase/migrations/0002_moved.sql":files[source]})?.detail ?? "",/approved migration must define RPC/);
+});

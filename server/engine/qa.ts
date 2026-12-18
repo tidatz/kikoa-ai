@@ -42,7 +42,7 @@ function resolveRef(from: string, ref: string) {
 /**
  * Deterministic quality checks — no AI tokens are spent. Generated code is parsed, never executed.
  */
-export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[]; requirements?: Parameters<typeof backendSourceCheck>[3] }): Check[] {
+export function runStaticChecks(files: Record<string, string>, opts: { profile: string; social?: string[]; requiredPages?: { name: string; path?: string }[]; requirements?: Parameters<typeof backendSourceCheck>[3]; workflow?: unknown }): Check[] {
   const checks: Check[] = [];
   const paths = Object.keys(files);
   const html = paths.filter((p) => p.endsWith(".html"));
@@ -150,7 +150,7 @@ export function runStaticChecks(files: Record<string, string>, opts: { profile: 
 
   if (opts.profile === "static-supabase") {
     const entryPages = [...new Set(["index.html", ...(opts.requiredPages ?? []).flatMap(page => page.path ? [normalizePage(page.path)] : [])])].filter(path => html.includes(path));
-    const wiring = backendSourceCheck(files, entryPages, resolveRef, opts.requirements);
+    const wiring = backendSourceCheck(files, entryPages, resolveRef, opts.requirements, opts.workflow);
     if (wiring) checks.push({ id: "backend_wiring", name: "Approved workflow has backend wiring in linked source", critical: true,
       status: wiring.missing.length ? "failed" : "passed", files: wiring.files,
       detail: wiring.missing.join(" ") || "Config and relevant backend calls found in linked code. Sign-in, saved records and permissions still require browser verification." });
@@ -193,8 +193,8 @@ function normalizePage(p: string) {
 
 /** React is checked by its build, but its source still passes the same credential gate before execution/publishing. */
 export function deploymentChecks(files: Record<string, string>, profile: string,
-  plan?: { pages?: {name:string;path?:string}[] } & Parameters<typeof backendSourceCheck>[3]): Check[] {
-  const checks = runStaticChecks(files, { profile, requiredPages: plan?.pages, requirements: plan });
+  plan?: { pages?: {name:string;path?:string}[] } & Parameters<typeof backendSourceCheck>[3], workflow?: unknown): Check[] {
+  const checks = runStaticChecks(files, { profile, requiredPages: plan?.pages, requirements: plan, workflow });
   return profile === "vite-react" ? checks.filter(check => check.id === "security") : checks;
 }
 

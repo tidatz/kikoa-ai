@@ -203,7 +203,7 @@ async function qualityLoop(job: JobRow, project: Project, spec: any, baseProgres
     await setStage(job.id, "testing", baseProgress + round * 3, round ? `QA Engineer re-running checks (round ${round + 1})` : "QA Engineer is running automated checks");
     const started = Date.now();
     const files = await asSystem((tx) => filesMap(tx, project.id));
-    checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea), requirements: spec.status === "approved" ? spec.requirements : undefined });
+    checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", requiredPages, social: socialFeatures(spec.brief?.idea), requirements: spec.status === "approved" ? spec.requirements : undefined, workflow: spec.status === "approved" ? spec.architecture?.workflow : undefined });
     checks.push(...manualAcceptanceChecks(spec));
     const s = summarize(checks);
     await asSystem(async (tx) => {

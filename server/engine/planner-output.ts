@@ -92,15 +92,17 @@ export const readArchitecture = (raw: string, maxTasks: number, needsSystem = fa
       throw new InvalidPlannerOutput("explicit backend needs static-supabase, named tables and SQL migration tasks under supabase/migrations; do not substitute static-web");
     const w = plan.workflow;
     if (!w)
-      throw new InvalidPlannerOutput("include workflow with page, persisted table, operation (rpc or edge), implementation source, input, success, access and verification");
+      throw new InvalidPlannerOutput("include workflow with page, persisted table, SQL/RPC operation, implementation source, input, success, access and verification");
     const page=normalizePath(w.page), source=normalizePath(w.operation.source);
     const table=plan.database.tables.find(t=>t.name===w.table || t.name==="public."+w.table);
-    const validSource = w.operation.kind === "rpc"
-      ? /^[a-z][a-z0-9_]*$/.test(w.operation.name) && migrationPath.test(source)
-      : source === `supabase/functions/${w.operation.name}/index.ts`;
+    if (w.operation.kind !== "rpc")
+      throw new InvalidPlannerOutput("generic Edge Functions require a separately verified runtime; use a SQL/RPC operation for this managed workflow");
+    const validSource = /^[a-z][a-z0-9_]*$/.test(w.operation.name) && migrationPath.test(source);
+    if (plan.backend?.api && !plan.backend.api.some(api => api.kind === "rpc" && api.name === w.operation.name))
+      throw new InvalidPlannerOutput("backend.api must list the same RPC name as the workflow operation");
     if (!paths.has(page) || !page.endsWith(".html") || !paths.has(source) || !validSource ||
         !table?.columns?.length || !table?.policies?.length)
-      throw new InvalidPlannerOutput("workflow must reference a planned HTML page, a planned RPC migration or Edge implementation, and a named table with columns and access policies");
+      throw new InvalidPlannerOutput("workflow must reference a planned HTML page, a planned RPC migration, and a named table with columns and access policies");
     if (needsAuth && (!plan.authStrategy?.trim() || /^(none|n\/?a|not required|no auth|no login|hakuna)(\b|$)/i.test(plan.authStrategy.trim())))
       throw new InvalidPlannerOutput("provide a Supabase Auth strategy, and state which authenticated role may read or change the records");
   }

@@ -41,12 +41,12 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     if not exists(select 1 from pg_roles where rolname='anon') then create role anon nologin nosuperuser noinherit; end if;
     if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin nosuperuser noinherit; end if;
   end $roles$;`);
-  const ownerId=randomUUID(), outsiderId=randomUUID();
+  const ownerId=randomUUID(), outsiderId=randomUUID(), receptionistId=randomUUID();
   await database.query(`create schema auth;
     create table auth.users(id uuid primary key,email text,email_confirmed_at timestamptz);
     create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('fixture.auth_uid',true),'')::uuid$$;
     grant usage on schema auth to authenticated;`);
-  await database.query("insert into auth.users values ($1,'owner@example.test',now()),($2,'outsider@example.test',now())",[ownerId,outsiderId]);
+  await database.query("insert into auth.users values ($1,'owner@example.test',now()),($2,'outsider@example.test',now()),($3,'reception@example.test',now())",[ownerId,outsiderId,receptionistId]);
   const generated = zuriBookingFiles("owner@example.test");
   const [setupCode]=templateBootstrapCodes(generated);
   assert.ok(setupCode);
@@ -70,7 +70,8 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
         res.setHeader("Access-Control-Allow-Headers","apikey, content-type, authorization");
         if(req.method==="OPTIONS"){res.writeHead(204).end();return;}
         if(req.method!=="POST" || req.headers.apikey!==apiKey){res.writeHead(403).end();return;}
-        const user=req.headers.authorization==="Bearer fixture-owner" ? ownerId : (req.headers.authorization==="Bearer fixture-outsider" ||
+        const user=req.headers.authorization==="Bearer fixture-owner" ? ownerId :
+          req.headers.authorization==="Bearer fixture-reception" ? receptionistId : (req.headers.authorization==="Bearer fixture-outsider" ||
           req.headers.authorization?.endsWith(".fixture") && req.headers.authorization.includes("Bearer eyJ0eXAiOiJKV1QifQ.")) ? outsiderId : null;
         if(!user){res.writeHead(403).end();return;}
         let raw="";for await (const part of req)raw+=part;
@@ -354,7 +355,11 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     await fill();await submit();await status(/could not confirm/i);
     await page.reload();
     await page.waitForFunction(() => !(document.querySelector("#booking button[type=submit]") as HTMLButtonElement).disabled);
-    await fill();await submit();await status(/request received/i);
+    await fill();await submit();
+    const receipt=await status(/request received/i);
+    const guestReference=receipt?.match(/Save reference ([a-f0-9-]{36})\./i)?.[1];
+    assert.ok(guestReference,"The guest received a reference in the browser");
+    assert.equal(guestReference,calls[1].p_request_id);
     assert.equal(calls[0].p_request_id,calls[1].p_request_id);
     assert.equal((await rows()).length,1);
     await page.locator("#new-booking").click();
@@ -383,7 +388,7 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
           export function createClient(url,key){
             let token="";
             const signInWithPassword=async({email,password})=>{
-              token=password==="fixture-password"?(email==="owner@example.test"?"fixture-owner":email==="outsider@example.test"?"fixture-outsider":""):"";
+              token=password==="fixture-password"?(email==="owner@example.test"?"fixture-owner":email==="outsider@example.test"?"fixture-outsider":email==="reception@example.test"?"fixture-reception":""):"";
               return token?{data:{session:{}},error:null}:{data:{},error:"Invalid fixture credentials"};
             };
             return {auth:{signInWithPassword,signOut:async()=>{token="";}},rpc:async(name,p)=>{
@@ -426,7 +431,18 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
       await second.getByRole("button",{name:"Confirm stay",exact:true}).click();
       await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Check overlaps"));
       await second.getByText("garden · pending",{exact:true}).waitFor();
-      await desk.reload();await login("owner@example.test");
+      // Explicit fixture provisioning, not evidence of any in-app staff invitation.
+      await database.query("insert into public.kikoa_staff(user_id,role) values ($1,'member')",[receptionistId]);
+      await desk.reload();
+      assert.equal(await desk.locator("#staff-tools").isVisible(),false,"Reload does not retain the desk session");
+      const replied=desk.waitForResponse((res: any)=>new URL(res.url()).pathname==="/rest/v1/rpc/zuri_desk" &&
+        res.request().method()==="POST" && res.request().headers().authorization==="Bearer fixture-reception");
+      await login("reception@example.test");
+      const deskReply=await replied;
+      assert.equal(deskReply.status(),200);
+      const deskRows=await deskReply.json();
+      assert.equal(deskRows.filter((row:{id:string})=>row.id===guestReference).length,1);
+      await first.getByText("Reference: "+guestReference,{exact:true}).waitFor();
       await first.getByText("garden · confirmed",{exact:true}).waitFor();
       assert.equal((await database.query("select count(*)::int as n from public.zuri_decisions")).rows[0].n,1);
       sdkFailures=2;const lastAttempts=sdkAttempts;

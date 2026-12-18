@@ -610,7 +610,7 @@ projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), as
     const { project } = await projectFor(tx, u.id, c.req.param("id"));
     const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
     const files = await filesMap(tx, project.id);
-    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []), requirements: spec?.status === "approved" ? spec.requirements : undefined });
+    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []), requirements: spec?.status === "approved" ? spec.requirements : undefined, workflow: spec?.status === "approved" ? (spec.architecture as {workflow?:unknown} | null)?.workflow : undefined });
     checks.push(...manualAcceptanceChecks(spec));
     const s = summarize(checks);
     const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();

@@ -85,6 +85,8 @@ async function openDesk(moduleUrl){
      for(const value of [row.room+" · "+row.state,row.arrival+" → "+row.departure,row.guests+" guests",row.contact]){
        const line=document.createElement("strong");line.textContent=value;card.append(line);
      }
+     const reference=document.createElement("small");
+     reference.textContent="Reference: "+row.id;card.append(reference);
      for(const choice of row.state==="pending"?["confirmed","declined"]:row.state==="confirmed"?["cancelled"]:[]){
        const button=document.createElement("button");
        button.textContent=({confirmed:"Confirm stay",declined:"Decline request",cancelled:"Cancel reservation"})[choice];

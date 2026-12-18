@@ -1,4 +1,5 @@
 import { parse } from "acorn";
+import { normalizePath } from "./files.ts";
 import { RESERVED_CONFIG, RESERVED_ROUTER } from "./registry.ts";
 
 type Node = {type?: string; [key: string]: any};
@@ -20,15 +21,27 @@ function findText(node: unknown, predicate: (text: string) => boolean): boolean 
 const prop = (n: Node | undefined) => n?.type === "MemberExpression" ? (n.computed ? n.property?.value : n.property?.name) : undefined;
 
 /** Source evidence only. Read linked application scripts. Do not execute customer code. */
-export function backendSourceCheck(files: Record<string, string>, html: string[], resolve: Resolve, approvedRequirements?: unknown) {
+export function backendSourceCheck(files: Record<string, string>, html: string[], resolve: Resolve, approvedRequirements?: unknown, approvedWorkflow?: unknown) {
+  const workflow = approvedWorkflow as {page?:string; table?:string; operation?:{kind?:string;name?:string;source?:string}} | null | undefined;
+  const expected = workflow?.operation;
   const requirements = approvedRequirements as Need | undefined;
   const needAuth = requirements?.auth?.required === true;
   const needData = requiresPersistence(requirements);
   const visited = new Set<string>(), evidence = new Set<string>();
   const routeIssues = new Set<string>();
-  const sql = Object.entries(files).filter(([p]) => /^supabase\/migrations\/[^/]+\.sql$/.test(p)).map(([, c]) =>
-    c.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, "")).join("\n");
-  const declared = new Set([...sql.matchAll(/create\s+(?:or\s+replace\s+)?function\s+(?:public\s*\.\s*)?"?([a-z][a-z0-9_]{0,62})"?\s*\(/gi)].map(match=>match[1].toLowerCase()));
+  const migrations = new Map(Object.entries(files).filter(([p]) => /^supabase\/migrations\/[^/]+\.sql$/.test(p)).map(([p,c]) =>
+    [p,c.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, "")]));
+  const sql = [...migrations.values()].join("\n");
+  const declarations = (source: string) => new Set([...source.matchAll(/create\s+(?:or\s+replace\s+)?function\s+(?:public\s*\.\s*)?"?([a-z][a-z0-9_]{0,62})"?\s*\(/gi)].map(match=>match[1].toLowerCase()));
+  const declared = declarations(sql);
+  let approvedPage: string | undefined, approvedSource: string | undefined;
+  if (workflow) {
+    try {
+      if (typeof workflow.page === "string") approvedPage = normalizePath(workflow.page);
+      if (typeof expected?.source === "string") approvedSource = normalizePath(expected.source);
+    } catch { /* Invalid persisted paths are reported below. */ }
+  }
+  let fromApprovedPage = false, matched = false;
   let config = false, auth = false, writes = false, usedRouter = false;
   function inspect(path: string, source: string) {
     let ast: Node;
@@ -73,11 +86,19 @@ export function backendSourceCheck(files: Record<string, string>, html: string[]
             `supabase/functions/${name}/index.ts`, `supabase/functions/${name}/index.js`,
           ].some(file => Object.hasOwn(files, file)));
           if (!linked) routeIssues.add(`${path}: ${route} must name a function present in this project's migrations or Edge Function source.`);
-          else { writes = true; evidence.add(path); }
+          else {
+            writes = true; evidence.add(path);
+            if (fromApprovedPage && route === "callRpc" && name === expected?.name) matched = true;
+          }
         }
+        if (fromApprovedPage && method === "rpc" && n.arguments[0]?.value === expected?.name) matched = true;
         if (method === "rpc" || (writeMethods.has(method) && callee?.object?.type === "CallExpression" && prop(callee.object.callee) === "from")) { writes = true; evidence.add(path); }
         if (method === "fetch" || callee?.name === "fetch") {
           const [url, options] = n.arguments;
+          const literalUrl = url?.type === "NewExpression" && url.callee?.name === "URL" ? url.arguments[0]?.value : url?.value;
+          const posts = options?.type === "ObjectExpression" && options.properties.some((p: Node) =>
+            (p.key?.name ?? p.key?.value) === "method" && typeof p.value?.value === "string" && p.value.value.toUpperCase() === "POST");
+          if (fromApprovedPage && expected?.name && literalUrl === "/rest/v1/rpc/" + expected.name && posts) matched = true;
           if (callee?.name === "fetch" && findText(url, s=>/^\/api(?:\/|$)/.test(s)))
             routeIssues.add(`${path}: static hosting does not run a project /api handler. Use kikoa.router.js with a real Supabase action.`);
           if (findText(url, s=>/\/auth\/v1\/(?:token|signup|otp|verify)(?:[/?]|$)/.test(s))) { auth = true; evidence.add(path); }
@@ -88,7 +109,11 @@ export function backendSourceCheck(files: Record<string, string>, html: string[]
     };
     walk(ast);
   }
-  for (const path of html) {
+  for (const path of [...new Set([...html, ...(approvedPage && Object.hasOwn(files,approvedPage) && approvedPage.endsWith(".html") ? [approvedPage] : [])])]) {
+    fromApprovedPage = path === approvedPage;
+    // Each entry has its own dependency graph; a shared script may be reachable from more than one entry.
+    visited.clear();
+    visited.add(path);
     const markup = files[path].replace(/<!--[\s\S]*?-->/g,"");
     for (const [,attrs,body] of markup.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
       const type = attrs.match(/\btype\s*=\s*["']?([^\s"']+)/i)?.[1]?.toLowerCase();
@@ -100,6 +125,17 @@ export function backendSourceCheck(files: Record<string, string>, html: string[]
       if (!visited.has(target) && Object.hasOwn(files,target)) { visited.add(target); inspect(target, files[target]); }
     }
   }
+  if (workflow) {
+    if (expected?.kind !== "rpc") routeIssues.add("The approved workflow needs a verified runtime; replan its primary action as SQL/RPC.");
+    else {
+      if (!approvedPage?.endsWith(".html") || !Object.hasOwn(files,approvedPage)) routeIssues.add("The approved workflow page is missing.");
+      else if (!matched) routeIssues.add(`The approved workflow page must link a call to RPC ${expected.name}.`);
+      if (!approvedSource || !expected.name || !declarations(migrations.get(approvedSource) ?? "").has(expected.name))
+        routeIssues.add(`The approved migration must define RPC ${expected.name}.`);
+      const tables = new Set([...sql.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\s*\.\s*)?"?([a-z][a-z0-9_]{0,62})"?\s*\(/gi)].map(m=>m[1].toLowerCase()));
+      if (!workflow.table || !tables.has(workflow.table)) routeIssues.add(`The approved table ${workflow.table ?? "(missing)"} is not declared in project migrations.`);
+    }
+  }
   const missing = [
     (needAuth || needData) && !config && "Import the reserved database config from a script linked by an application page.",
     needAuth && !auth && "Wire a Supabase sign-in operation in a linked script.",
@@ -107,5 +143,5 @@ export function backendSourceCheck(files: Record<string, string>, html: string[]
     ...routeIssues,
   ].filter(Boolean);
   if (!needAuth && !needData && !usedRouter && !routeIssues.size) return null;
-  return {missing, files:[...new Set([...html,...evidence])]};
+  return {missing, files:[...new Set([...html,...evidence,...(approvedPage ? [approvedPage] : []),...(approvedSource ? [approvedSource] : [])])]};
 }

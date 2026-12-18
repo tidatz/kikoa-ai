@@ -201,7 +201,8 @@ async function runDeploy(job: JobRow) {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
     await deployLog(dep.id, `Validating checkpoint #${version.number} (${version.fileCount} files)`);
     {
-      const checks = deploymentChecks(files, project.techProfile ?? "static-web", release.candidate.spec?.requirements as Parameters<typeof deploymentChecks>[2]);
+      const checks = deploymentChecks(files, project.techProfile ?? "static-web", release.candidate.spec?.requirements as Parameters<typeof deploymentChecks>[2],
+        release.candidate.spec?.status === "approved" ? (release.candidate.spec.architecture as {workflow?:unknown} | null)?.workflow : undefined);
       const s = summarize(checks);
       await asSystem((tx) => tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, versionId: version.id, status: s.status, checks, summary: `Pre-deploy: ${s.summary}` }));
       await deployLog(dep.id, `Checks: ${s.summary}`);
