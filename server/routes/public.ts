@@ -1,4 +1,5 @@
 import { checkedProjectDatabase } from "../infra/project-db-config.ts";
+import { withBrowserRuntime } from "../infra/browser-router.ts";
 import { browserDbModule } from "../infra/browser-db-config.ts";
 import { readZuriBinding } from "../infra/zuri-publishing.ts";
 import { serveProjectFiles as serve } from "../infra/serve-project.ts";
@@ -9,7 +10,7 @@ import { asSystem } from "../db.ts";
 import { ok } from "../http.ts";
 import { verifySignature } from "../crypto.ts";
 import { filesMap } from "../engine/files.ts";
-import { RESERVED_CONFIG, TECH_PROFILES } from "../engine/registry.ts";
+import { TECH_PROFILES } from "../engine/registry.ts";
 import { entitlements, hasFeature, isPlanConfigured } from "../billing/entitlements.ts";
 import { configuredPublishBase, HOST_KIND_HEADER, HOST_PROJECT_HEADER, isHostOrChild, isProviderHostname, normalHostname, publishedSlugForHost, type HostedKind } from "../infra/hosted-domains.ts";
 import { recoverJobs } from "../jobs.ts";
@@ -82,7 +83,7 @@ async function liveFiles(projectId: string, deploymentId?: string) {
   const checked = await checkedProjectDatabase(d.projectId, files, d.environment === "production" ? "production" : "development", {
     expectedBinding: readZuriBinding(d.logs), requireBinding: d.environment === "production",
   });
-  return { ...files, [RESERVED_CONFIG]: browserDbModule(checked.config) };
+  return withBrowserRuntime(files, browserDbModule(checked.config));
 }
 
 publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
@@ -92,9 +93,9 @@ publicRoutes.get("/preview/:projectId/:token/*", async (c) => {
     return new Response("Preview link expired. Reopen the preview from the KIKOA workspace.", { status: 403 });
   }
   const files = await asSystem((tx) => filesMap(tx, projectId));
-  files[RESERVED_CONFIG] = browserDbModule((await checkedProjectDatabase(projectId, files, "development")).config);
+  const runtimeFiles = withBrowserRuntime(files, browserDbModule((await checkedProjectDatabase(projectId, files, "development")).config));
   const prefix = `/preview/${projectId}/${token}/`;
-  return serve(files, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", observe:true, frameAncestors: "'self'" });
+  return serve(runtimeFiles, new URL(c.req.url).pathname.slice(prefix.length), { sandboxed: true, cache: "no-store", observe:true, frameAncestors: "'self'" });
 });
 publicRoutes.get("/preview/:projectId/:token", (c) => c.redirect(`${new URL(c.req.url).pathname}/`, 301));
 

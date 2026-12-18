@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {chromium} from "playwright-core";
+import {createRequire} from "node:module";
+import {pathToFileURL} from "node:url";
 import {starterSource} from "../../src/lib/starter-source.ts";
 import {ENTRY_TEMPLATES} from "../../src/lib/entry-templates.ts";
 import {runStaticChecks} from "../../server/engine/qa.ts";
@@ -14,7 +15,10 @@ test("presentation audit flags missing image descriptions, empty links and fille
 });
 
 test("seven standalone previews and backend layouts fit phone, tablet and desktop without external assets",async t=>{
- const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
+ const tools=createRequire(new URL("../fixtures/zuri-tools/package.json",import.meta.url));
+ const binary=(await import(pathToFileURL(tools.resolve("@sparticuz/chromium")).href)).default;
+ const {chromium}=tools("playwright");
+ const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||await binary.executablePath(),args:["--no-sandbox"]});
  t.after(()=>browser.close());
  const page=await browser.newPage();
  page.setDefaultTimeout(5000);

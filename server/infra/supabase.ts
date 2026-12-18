@@ -1,5 +1,6 @@
 import { providerError, unavailable } from "../http.ts";
 import { userSecret } from "./integrations.ts";
+import { oauthDevelopmentToken } from "./supabase-oauth.ts";
 
 /**
  * Supabase Management API adapter (initial managed PostgreSQL provider).
@@ -8,16 +9,47 @@ import { userSecret } from "./integrations.ts";
  */
 const API = "https://api.supabase.com/v1";
 
-async function sb(userId: string, path: string, init: RequestInit = {}) {
-  const s = await userSecret(userId, "supabase");
-  if (!s) throw unavailable("Connect Supabase (personal access token) in Settings → Integrations to provision databases.");
-  const res = await fetch(`${API}${path}`, {
-    ...init, headers: { authorization: `Bearer ${s.secret.token}`, "content-type": "application/json" }, signal: AbortSignal.timeout(60000),
+type DatabaseTarget = { projectId:string; environment:string };
+export async function managementToken(userId:string, ref:string, target?:DatabaseTarget) {
+  if (!/^[a-z0-9]{20}$/.test(ref)) throw unavailable("Invalid Supabase project.");
+  if (target?.environment==="development") {
+    const oauth=await oauthDevelopmentToken(userId,target.projectId,ref);
+    if(oauth)return {token:oauth,scoped:true};
+  }
+  const s=await userSecret(userId,"supabase");
+  if(!s?.secret.token)throw unavailable("Connect Supabase for this environment before continuing.");
+  return {token:s.secret.token,scoped:false};
+}
+
+async function send(path:string,token:string,init:RequestInit={}) {
+  const res=await fetch(`${API}${path}`, {
+    ...init,redirect:"error",headers:{authorization:`Bearer ${token}`,"content-type":"application/json"},
+    signal:AbortSignal.timeout(60000),
   });
-  const text = await res.text();
-  let json: any = null; try { json = text ? JSON.parse(text) : null; } catch { json = { message: text }; }
-  if (!res.ok) throw providerError("Supabase", res.status, json?.message ?? json?.error);
-  return json;
+  if(!res.ok) {
+    // Never surface provider bodies here; raw errors may contain SQL or credentials.
+    await res.body?.cancel();
+    throw providerError("Supabase",res.status,res.status===401||res.status===403 ? "Check the connection and granted permissions." : undefined);
+  }
+  return res.json();
+}
+
+async function sb(userId:string,path:string,init:RequestInit={}) {
+  const s=await userSecret(userId,"supabase");
+  if(!s?.secret.token)throw unavailable("Connect Supabase in Settings → Integrations for this action.");
+  return send(path,s.secret.token,init);
+}
+
+async function existing(userId:string,ref:string,endpoint:"keys"|"query"|"health"|"backups",target?:DatabaseTarget, query?:{query:string;read_only?:boolean}) {
+  const credential=await managementToken(userId,ref,target);
+  if (credential.scoped && (endpoint==="health" || endpoint==="backups")) throw unavailable("This development grant does not manage backups or service settings.");
+  return projectRequest(ref,endpoint,credential.token,query);
+}
+
+export function projectRequest(ref:string,endpoint:"keys"|"query"|"health"|"backups",token:string,query?:{query:string;read_only?:boolean}) {
+  if(!/^[a-z0-9]{20}$/.test(ref))throw unavailable("Invalid Supabase project.");
+  const suffix={keys:"/api-keys?reveal=false",query:"/database/query",health:"/health?services=db&services=rest&services=auth",backups:"/database/backups"}[endpoint];
+  return send(`/projects/${ref}${suffix}`,token,query ? {method:"POST", body:JSON.stringify(query)} : {});
 }
 
 export const supabase = {
@@ -26,9 +58,11 @@ export const supabase = {
     sb(userId, "/projects", { method: "POST", body: JSON.stringify(body) }),
   getProject: (userId: string, ref: string) => sb(userId, `/projects/${ref}`),
   apiKeys: (userId: string, ref: string) => sb(userId, `/projects/${ref}/api-keys`),
-  query: (userId: string, ref: string, query: string) => sb(userId, `/projects/${ref}/database/query`, { method: "POST", body: JSON.stringify({ query }) }),
-  backups: (userId: string, ref: string) => sb(userId, `/projects/${ref}/database/backups`),
-  health: (userId: string, ref: string) => sb(userId, `/projects/${ref}/health?services=db&services=rest&services=auth`),
+  maskedApiKeys: (userId:string,ref:string,target?:DatabaseTarget) => existing(userId,ref,"keys",target),
+  query: (userId:string,ref:string,query:string,target?:DatabaseTarget) => existing(userId,ref,"query",target,{query}),
+  queryReadOnly: (userId:string,ref:string,query:string,target?:DatabaseTarget) => existing(userId,ref,"query",target,{query,read_only:true}),
+  backups: (userId:string,ref:string,target?:DatabaseTarget) => existing(userId,ref,"backups",target),
+  health: (userId:string,ref:string,target?:DatabaseTarget) => existing(userId,ref,"health",target),
 };
 
 export const INTROSPECT_SQL = `

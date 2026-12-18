@@ -1,0 +1,11 @@
+User-agent: *
+Disallow: /api/
+Disallow: /app
+Disallow: /preview/
+Disallow: /s/d-
+Disallow: /_hosted/
+Disallow: /login
+Disallow: /register
+Disallow: /reset-password
+
+Sitemap: https://kikoa.site/sitemap.xml

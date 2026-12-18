@@ -16,16 +16,17 @@ export interface SandboxAdapter {
 }
 
 async function creds() {
-  const s = await platformSecret("vercel_sandbox");
-  const token = process.env.VERCEL_SANDBOX_TOKEN || s?.secret.token;
-  const teamId = process.env.VERCEL_SANDBOX_TEAM_ID || s?.secret.teamId;
-  const projectId = process.env.VERCEL_SANDBOX_PROJECT_ID || s?.secret.projectId;
-  if (!token || !teamId || !projectId) return null;
-  return { token, teamId, projectId };
+  const { VERCEL_SANDBOX_TOKEN:token, VERCEL_SANDBOX_TEAM_ID:teamId, VERCEL_SANDBOX_PROJECT_ID:projectId } = process.env;
+  if (token && teamId && projectId) return { token, teamId, projectId };
+  const s = (await platformSecret("vercel_sandbox"))?.secret;
+  if (!s?.token || !s.teamId || !s.projectId) return null;
+  return { token:s.token, teamId:s.teamId, projectId:s.projectId };
 }
 
 export async function sandboxStatus() {
-  return (await creds()) ? { provider: "vercel", configured: true } : { provider: "vercel", configured: false };
+  // This reports credential readiness only. It does not start a sandbox or spend credits.
+  const c = await creds().catch(() => null);
+  return { provider:"vercel", configured:!!c };
 }
 
 const MAX_LOG = 20000;

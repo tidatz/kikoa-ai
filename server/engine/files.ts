@@ -3,7 +3,7 @@ import { projectFiles, projectVersions, projects } from "../../db/schema.ts";
 import type { Tx } from "../db.ts";
 import { sha256 } from "../crypto.ts";
 import { bad } from "../http.ts";
-import { RESERVED_CONFIG } from "./registry.ts";
+import { RESERVED_CONFIG, RESERVED_ROUTER } from "./registry.ts";
 import { preserveTemplateBootstrap, templateExportFiles } from "./template-export.ts";
 
 export type FileOp =
@@ -44,7 +44,7 @@ export async function applyOps(tx: Tx, projectId: string, ops: FileOp[], limits:
   for (const op of ops) {
     let path: string;
     try { path = normalizePath(op.path); } catch (e) { results.push({ path: op.path, op: op.op, ok: false, error: (e as Error).message }); continue; }
-    if (path === RESERVED_CONFIG && !opts.allowReserved) { results.push({ path, op: op.op, ok: false, error: "reserved file managed by KIKOA" }); continue; }
+    if (path === RESERVED_ROUTER || (path === RESERVED_CONFIG && !opts.allowReserved)) { results.push({ path, op: op.op, ok: false, error: "reserved file managed by KIKOA" }); continue; }
     if (op.op === "delete") {
       delete current[path];
       results.push({ path, op: "delete", ok: true });

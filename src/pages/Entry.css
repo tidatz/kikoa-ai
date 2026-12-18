@@ -115,3 +115,14 @@
 .k-entry-grid{align-items:start}
 .k-entry-send{min-height:44px;min-width:44px}
 @media(max-width:500px){.k-entry-head>div{height:56px}.k-ideas{gap:5px}.k-ideas button{padding:10px 9px;font-size:12px;gap:5px}.k-intro h1{max-width:340px}.k-gallery{padding-inline:14px}.k-entry-stage{padding-inline:15px}}
+
+.k-thumb>img,.k-system-cover{width:100%;height:100%;object-fit:cover;object-position:top;display:block}
+.k-system-cover{display:grid;align-content:center;gap:5px;padding:18px;color:#1a3850;background:#dce9f3;text-align:left}
+.k-system-cover strong{font-size:clamp(16px,2.4vw,28px)}
+.k-system-cover span{font-size:12px}
+.k-system-details{padding:16px;overflow:auto}
+.k-system-details img{display:block;width:min(100%,540px);margin:0 auto 16px;border-radius:10px}
+.k-system-details h3{margin:0 0 6px}
+.k-system-details p{margin:0}
+.k-entry-preview[open]:has(.k-system-details){width:min(calc(100% - 24px),710px);height:auto;max-height:calc(100dvh - 24px);margin:auto;border-radius:14px}
+.k-thumb>img,.k-system-cover{border-radius:inherit}

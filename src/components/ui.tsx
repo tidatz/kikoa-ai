@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes, type TextareaHTMLAttributes, type SelectHTMLAttributes } from "react";
 import { Loader2, X, CheckCircle2, AlertTriangle, Info } from "lucide-react";
 import { api } from "../lib/api";
 
@@ -103,21 +103,72 @@ export function Empty({ icon, title, desc, action }: { icon?: ReactNode; title: 
   );
 }
 
+const openDialogs: HTMLDivElement[] = [];
+const isTopDialog = (panel: HTMLDivElement) => openDialogs.at(-1) === panel;
+function tabbableIn(panel: HTMLDivElement) {
+  return [...panel.querySelectorAll<HTMLElement>("a[href], button, input, select, textarea, iframe, [tabindex], [contenteditable=true], summary")]
+    .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[inert], [aria-hidden=true]") &&
+      el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible");
+}
+
 export function Modal({ open, onClose, title, children, wide }: { open: boolean; onClose: () => void; title: string; children: ReactNode; wide?: boolean }) {
-  useEffect(() => {
-    if (!open) return;
-    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [open, onClose]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const closeRef = useRef(onClose);
+  useLayoutEffect(() => { closeRef.current = onClose; }, [onClose]);
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    openDialogs.push(panel);
+    const focusFirst = () => (tabbableIn(panel)[0] ?? panel).focus({ preventScroll: true });
+    if (!panel.contains(document.activeElement)) focusFirst();
+    const onKey = (event: KeyboardEvent) => {
+      if (!isTopDialog(panel) || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeRef.current();
+      } else if (event.key === "Tab") {
+        const items = tabbableIn(panel);
+        const first = items[0];
+        const last = items.at(-1);
+        if (!first || !last) {
+          event.preventDefault();
+          panel.focus({ preventScroll: true });
+        } else if (!items.some(el => el === document.activeElement) ||
+          (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+    };
+    const onFocus = (event: FocusEvent) => {
+      if (isTopDialog(panel) && event.target instanceof Node && !panel.contains(event.target)) focusFirst();
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("focusin", onFocus);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocus);
+      const wasTop = isTopDialog(panel);
+      const index = openDialogs.indexOf(panel);
+      if (index >= 0) openDialogs.splice(index, 1);
+      if (!wasTop) return;
+      const next = openDialogs.at(-1);
+      if (opener?.isConnected && !panel.contains(opener) && (!next || next.contains(opener))) {
+        opener.focus({ preventScroll: true });
+      }
+      if (next && !next.contains(document.activeElement)) (tabbableIn(next)[0] ?? next).focus({ preventScroll: true });
+    };
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-navy-950/80 backdrop-blur-sm p-0 sm:p-4" onMouseDown={onClose}>
-      <div role="dialog" aria-modal aria-label={title} onMouseDown={(e) => e.stopPropagation()}
-        className={cx("fade-in w-full max-h-[92vh] overflow-y-auto scroll-thin rounded-t-2xl sm:rounded-2xl border border-line bg-navy-850 p-5 sm:p-6", wide ? "sm:max-w-3xl" : "sm:max-w-lg")}>
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <button onClick={onClose} className="text-muted hover:text-white" aria-label="Close"><X className="size-5" /></button>
+      <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}
+        className={cx("fade-in w-full min-w-0 max-h-[92vh] supports-[height:100dvh]:max-h-[92dvh] overflow-y-auto scroll-thin rounded-t-2xl sm:rounded-2xl border border-line bg-navy-850 p-5 sm:p-6", wide ? "sm:max-w-3xl" : "sm:max-w-lg")}>
+        <div className="flex items-start justify-between gap-3 mb-4">
+          <h2 id={titleId} className="min-w-0 break-words text-lg font-semibold">{title}</h2>
+          <button type="button" onClick={onClose} className="grid size-11 shrink-0 place-items-center rounded-md text-muted hover:text-white focus-visible:ring-2 focus-visible:ring-cyan" aria-label="Close"><X className="size-5" aria-hidden="true" /></button>
         </div>
         {children}
       </div>

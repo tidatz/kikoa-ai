@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { zuriBookingFiles, ZURI_MIGRATION } from "../server/engine/zuri-booking.ts";
+import { templateBootstrapCodes } from "../server/engine/template-export.ts";
+import { withBrowserRuntime } from "../server/infra/browser-router.ts";
 import { serveProjectFiles } from "../server/infra/serve-project.ts";
 
 // The adapter is deliberately local. It runs the actual migration and RPC as
@@ -13,7 +15,7 @@ import { serveProjectFiles } from "../server/infra/serve-project.ts";
 const configured = process.env.ZURI_TEST_DATABASE_URL;
 test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
   skip: !configured && "Run with scripts/with-zuri-postgres.mjs and the optional zuri-tools dependencies",
-  timeout: 90_000,
+  timeout: 180_000,
 }, async (t) => {
   const baseUrl = new URL(configured!);
   assert.ok(["postgres:", "postgresql:"].includes(baseUrl.protocol), "Use a PostgreSQL test URL");
@@ -39,7 +41,15 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     if not exists(select 1 from pg_roles where rolname='anon') then create role anon nologin nosuperuser noinherit; end if;
     if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin nosuperuser noinherit; end if;
   end $roles$;`);
-  const generated = zuriBookingFiles();
+  const ownerId=randomUUID(), outsiderId=randomUUID(), receptionistId=randomUUID();
+  await database.query(`create schema auth;
+    create table auth.users(id uuid primary key,email text,email_confirmed_at timestamptz);
+    create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('fixture.auth_uid',true),'')::uuid$$;
+    grant usage on schema auth to authenticated;`);
+  await database.query("insert into auth.users values ($1,'owner@example.test',now()),($2,'outsider@example.test',now()),($3,'reception@example.test',now())",[ownerId,outsiderId,receptionistId]);
+  const generated = zuriBookingFiles("owner@example.test");
+  const [setupCode]=templateBootstrapCodes(generated);
+  assert.ok(setupCode);
   await database.query(generated[ZURI_MIGRATION]);
 
   let responseModes: string[] = [];
@@ -52,6 +62,37 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
       const requestUrl = new URL(req.url!, fixtureOrigin);
       if (requestUrl.pathname === "/previous") {
         res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html><h1>Local previous page</h1>"); return;
+      }
+      const staffRpc = requestUrl.pathname.match(/^\/rest\/v1\/rpc\/(kikoa_claim_owner|zuri_desk|zuri_decide)$/)?.[1];
+      if(staffRpc){
+        res.setHeader("Access-Control-Allow-Origin","*");
+        res.setHeader("Access-Control-Allow-Methods","POST, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers","apikey, content-type, authorization");
+        if(req.method==="OPTIONS"){res.writeHead(204).end();return;}
+        if(req.method!=="POST" || req.headers.apikey!==apiKey){res.writeHead(403).end();return;}
+        const user=req.headers.authorization==="Bearer fixture-owner" ? ownerId :
+          req.headers.authorization==="Bearer fixture-reception" ? receptionistId : (req.headers.authorization==="Bearer fixture-outsider" ||
+          req.headers.authorization?.endsWith(".fixture") && req.headers.authorization.includes("Bearer eyJ0eXAiOiJKV1QifQ.")) ? outsiderId : null;
+        if(!user){res.writeHead(403).end();return;}
+        let raw="";for await (const part of req)raw+=part;
+        const p=JSON.parse(raw);
+        const queries:Record<string,[string,unknown[]]>={
+          kikoa_claim_owner:["select public.kikoa_claim_owner($1::text) as result",[p.p_setup_token]],
+          zuri_desk:["select * from public.zuri_desk($1::int)",[p.p_offset]],
+          zuri_decide:["select public.zuri_decide($1::uuid,$2::text,$3::text) as result",[p.p_id,p.p_expected,p.p_next]]
+        };
+        const connection=new pg.Client({connectionString:baseUrl.href});
+        try{
+          await connection.connect();await connection.query("begin");await connection.query("set local role authenticated");
+          await connection.query("select set_config('fixture.auth_uid',$1,true)",[user]);
+          const [sql,args]=queries[staffRpc],result=await connection.query(sql,args);
+          await connection.query("commit");
+          res.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify(staffRpc==="zuri_desk"?result.rows:result.rows[0].result));
+        }catch{
+          await connection.query("rollback").catch(()=>{});
+          res.writeHead(403,{"Content-Type":"application/json"}).end(JSON.stringify({message:"Operation denied"}));
+        }finally{await connection.end();}
+        return;
       }
       if (requestUrl.pathname === "/rest/v1/rpc/zuri_request_booking") {
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -99,6 +140,25 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result.rows[0].request_id));
         return;
       }
+      if (/^\/bridge(?:-missing)?\//.test(requestUrl.pathname)) {
+        const missing = requestUrl.pathname.startsWith("/bridge-missing/");
+        const bridgeFiles=withBrowserRuntime({
+          "index.html": '<!doctype html><html lang="sw"><head><title>Router fixture</title></head><button id="book">Tuma ombi</button><button id="staff-only">Rekodi za mapokezi</button><output id="result" role="status"></output><script type="module" src="./router.js"></script></html>',
+          "router.js": `import {callRpc} from "./kikoa.router.js";
+            const result=document.querySelector("#result");
+            const user="eyJ0eXAiOiJKV1QifQ."+btoa(JSON.stringify({role:"authenticated",sub:"outside"})).replace(/=+$/,"")+".fixture";
+            document.querySelector("#book").onclick=async()=>{
+              const now=new Date(), start=new Date(+now+3*86400000).toISOString().slice(0,10), end=new Date(+now+5*86400000).toISOString().slice(0,10);
+              try { const id=await callRpc("zuri_request_booking",{p_request_id:crypto.randomUUID(),p_arrival:start,p_departure:end,p_guests:2,p_room:"garden",p_contact:"router-guest@example.invalid"}); result.textContent="Imepokelewa: "+id; }
+              catch(e){result.textContent=e.code}
+            };
+            document.querySelector("#staff-only").onclick=async()=>{try { await callRpc("zuri_desk",{p_offset:0},{accessToken:user});result.textContent="Unexpected access"; }catch(e){result.textContent=e.code;}};
+          `,
+        },`export const SUPABASE_URL=${missing?"null":JSON.stringify(fixtureOrigin)};export const SUPABASE_ANON_KEY=${missing?"null":JSON.stringify(apiKey)};`);
+        const response=serveProjectFiles(bridgeFiles,requestUrl.pathname.replace(/^\/bridge(?:-missing)?\//,""),{sandboxed:true,cache:"no-store"});
+        res.writeHead(response.status,Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
+        return;
+      }
       const missing = requestUrl.pathname.startsWith("/missing/");
       const files = { ...generated, "kikoa.config.js": `export const SUPABASE_URL=${missing ? "null" : JSON.stringify(fixtureOrigin)};export const SUPABASE_ANON_KEY=${missing ? "null" : JSON.stringify(apiKey)};` };
       const subpath = requestUrl.pathname.replace(/^\/(site|missing)\//, "");
@@ -123,6 +183,7 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
   // Prevent every browser request to an external host, including unexpected ones.
   await context.route("**/*", route => new URL(route.request().url()).origin === fixtureOrigin ? route.continue() : route.abort());
   const page = await context.newPage();
+  page.setDefaultTimeout(12000);
   const browserErrors: string[] = [];
   page.on("pageerror", (error: Error) => browserErrors.push(error.message));
   t.after(async () => {
@@ -142,7 +203,7 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     for (const name of ["guests", "room"]) await page.locator(`[name=${name}]`).selectOption(values[name]);
   }
   async function reset() {
-    await database.query("truncate public.zuri_booking_requests");
+    await database.query("truncate public.zuri_decisions, public.zuri_booking_requests");
     responseModes = []; calls = []; origins = [];
     await page.goto(fixtureOrigin + "/site/");
     await page.locator("#booking button[type=submit]").waitFor({ state: "visible" });
@@ -160,6 +221,39 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     await status(/not connected|not available/i);
     assert.equal(await page.locator("#booking button[type=submit]").isDisabled(), true);
     assert.equal(calls.length, 0);
+  });
+
+  await t.test("mobile guest sees the room estimate before submitting and can change the room without a write", async () => {
+    await reset();
+    await fill({ ...details, departure: day(9) });
+    assert.match((await page.locator("#stay-estimate").textContent())!,/TSh 380,000/);
+    await page.locator("[name=room]").selectOption("ocean");
+    assert.match((await page.locator("#stay-estimate").textContent())!,/TSh 570,000/);
+    await page.locator("[name=departure]").fill(day(7));
+    assert.equal((await page.locator("#stay-estimate").textContent())!.trim(),"");
+    assert.equal(calls.length,0);
+    assert.equal((await rows()).length,0);
+  });
+
+  await t.test("managed router in sandboxed browser saves to PostgreSQL, fails without binding, and denies nonstaff", async () => {
+    await reset();
+    await page.goto(fixtureOrigin+"/bridge-missing/");
+    await page.locator("#book").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent==="backend_not_connected");
+    assert.equal(calls.length,0);
+    await page.goto(fixtureOrigin+"/bridge/");
+    await page.locator("#book").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent?.startsWith("Imepokelewa:"));
+    const receipt=(await page.locator("#result").textContent())!.split(": ")[1];
+    assert.equal((await rows())[0].request_id,receipt);
+    assert.equal((await rows())[0].contact,"router-guest@example.invalid");
+    await page.reload();
+    await page.locator("#staff-only").click();
+    await page.waitForFunction(()=>document.querySelector("#result")?.textContent==="access_denied");
+    assert.deepEqual(await rows(),[{request_id:receipt,contact:"router-guest@example.invalid"}]);
+    const served=(await page.request.get(fixtureOrigin+"/bridge/kikoa.router.js"));
+    assert.match(await served.text(), /SUPABASE_ANON_KEY/);
+    assert.doesNotMatch(await served.text(), /SUPABASE_SERVICE_ROLE_KEY|OPENAI_API_KEY|PRIVATE OWNER SETUP CODE/);
   });
 
   await t.test("exact public CSP permits modules and RPC while a rapid double submit stores one normalized request", async () => {
@@ -253,6 +347,113 @@ test("Zuri browser → sandboxed public files → local RPC → PostgreSQL", {
     await fill(); await submit(); await status(/request received/i);
     assert.notEqual(calls[1].p_request_id, first);
     assert.equal((await rows()).length, 2);
+  });
+
+  await t.test("separate staff browser sees the durable requests and confirms only one overlapping stay",async()=>{
+    await reset();
+    responseModes=["wrong-id"]; // The first commit happened, but the guest cannot verify the receipt.
+    await fill();await submit();await status(/could not confirm/i);
+    await page.reload();
+    await page.waitForFunction(() => !(document.querySelector("#booking button[type=submit]") as HTMLButtonElement).disabled);
+    await fill();await submit();
+    const receipt=await status(/request received/i);
+    const guestReference=receipt?.match(/Save reference ([a-f0-9-]{36})\./i)?.[1];
+    assert.ok(guestReference,"The guest received a reference in the browser");
+    assert.equal(guestReference,calls[1].p_request_id);
+    assert.equal(calls[0].p_request_id,calls[1].p_request_id);
+    assert.equal((await rows()).length,1);
+    await page.locator("#new-booking").click();
+    await fill({...details,arrival:day(8),contact:"other@example.invalid"});
+    await submit();await status(/request received/i);
+    assert.equal((await rows()).length,2);
+    const guestStatus=await page.evaluate(async()=>fetch("/rest/v1/rpc/zuri_desk",{
+      method:"POST",headers:{apikey:"public-local-regression-key","Content-Type":"application/json"},body:JSON.stringify({p_offset:0})
+    }).then(r=>r.status));
+    assert.equal(guestStatus,403);
+    assert.equal(await page.locator("#reservations article").count(),0);
+
+    const staff=await browser.newContext({viewport:{width:1240,height:860}});
+    try{
+      // Only the Auth interface is simulated; all persistence and staff checks
+      // run under actual PostgreSQL roles with generated SQL in the same database.
+      let sdkAttempts = 0, sdkFailures = 1;
+      await staff.route("**/*",route=>{
+        const url=route.request().url();
+        if(new URL(url).origin===fixtureOrigin)return route.continue();
+        if(!["https://esm.sh/@supabase/supabase-js@2","https://esm.sh/@supabase/supabase-js@2?target=es2022"].includes(url))return route.abort();
+        sdkAttempts++;
+        if(sdkFailures>0){sdkFailures--;return route.abort();}
+
+        return route.fulfill({headers:{"Access-Control-Allow-Origin":"*","Content-Type":"text/javascript"},body:`
+          export function createClient(url,key){
+            let token="";
+            const signInWithPassword=async({email,password})=>{
+              token=password==="fixture-password"?(email==="owner@example.test"?"fixture-owner":email==="outsider@example.test"?"fixture-outsider":email==="reception@example.test"?"fixture-reception":""):"";
+              return token?{data:{session:{}},error:null}:{data:{},error:"Invalid fixture credentials"};
+            };
+            return {auth:{signInWithPassword,signOut:async()=>{token="";}},rpc:async(name,p)=>{
+              const r=await fetch(new URL("/rest/v1/rpc/"+name,url),{method:"POST",headers:{apikey:key,authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(p)});
+              const data=await r.json();return r.ok?{data,error:null}:{data:null,error:data};
+            }};
+          }`});
+      });
+      const desk=await staff.newPage();
+      desk.setDefaultTimeout(12000);
+      desk.on("dialog",dialog=>dialog.accept());
+      const login=async(email:string,code="")=>{
+        if(!await desk.locator("#desk").evaluate((el:HTMLDetailsElement)=>el.open)) await desk.locator("#desk summary").click();
+        await desk.locator("#staff input").nth(0).fill(email);
+        await desk.locator("#staff input").nth(1).fill("fixture-password");
+        if(code)await desk.locator("#staff input").nth(2).fill(code);
+        await desk.locator("#staff").getByRole("button",{name:"Sign in",exact:true}).click();
+      };
+      await desk.goto(fixtureOrigin+"/site/");
+      assert.equal(sdkAttempts,0,"SDK must not load until the staff desk opens");
+      await desk.locator("#desk summary").click();
+      await desk.locator("#desk-retry").waitFor({state:"visible"});
+      assert.equal(sdkAttempts,1);
+      assert.equal(await desk.locator("#staff button").first().isDisabled(),true,"cannot submit before Auth initializes");
+      assert.match((await desk.locator("#desk-note").textContent())!,/No sign-in was attempted/);
+      await desk.locator("#desk-retry").click();
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("confirmed staff account"));
+      assert.equal(sdkAttempts,2);
+      assert.equal(await desk.locator("#desk-retry").isVisible(),false);
+      await login("outsider@example.test");
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Unable to complete"));
+      assert.equal(await desk.locator("#staff-tools").isVisible(),false);
+      await desk.reload();await login("owner@example.test",setupCode);
+      const find=(contact:string)=>desk.locator("#reservations article").filter({hasText:contact});
+      const first=find("guest@example.invalid"),second=find("other@example.invalid");
+      await first.getByText("garden · pending",{exact:true}).waitFor();
+      await second.getByText("garden · pending",{exact:true}).waitFor();
+      await first.getByRole("button",{name:"Confirm stay",exact:true}).click();
+      await first.getByText("garden · confirmed",{exact:true}).waitFor();
+      await second.getByRole("button",{name:"Confirm stay",exact:true}).click();
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Check overlaps"));
+      await second.getByText("garden · pending",{exact:true}).waitFor();
+      // Explicit fixture provisioning, not evidence of any in-app staff invitation.
+      await database.query("insert into public.kikoa_staff(user_id,role) values ($1,'member')",[receptionistId]);
+      await desk.reload();
+      assert.equal(await desk.locator("#staff-tools").isVisible(),false,"Reload does not retain the desk session");
+      const replied=desk.waitForResponse((res: any)=>new URL(res.url()).pathname==="/rest/v1/rpc/zuri_desk" &&
+        res.request().method()==="POST" && res.request().headers().authorization==="Bearer fixture-reception");
+      await login("reception@example.test");
+      const deskReply=await replied;
+      assert.equal(deskReply.status(),200);
+      const deskRows=await deskReply.json();
+      assert.equal(deskRows.filter((row:{id:string})=>row.id===guestReference).length,1);
+      await first.getByText("Reference: "+guestReference,{exact:true}).waitFor();
+      await first.getByText("garden · confirmed",{exact:true}).waitFor();
+      assert.equal((await database.query("select count(*)::int as n from public.zuri_decisions")).rows[0].n,1);
+      sdkFailures=2;const lastAttempts=sdkAttempts;
+      await desk.reload();await desk.locator("#desk summary").click();
+      await desk.locator("#desk-retry").waitFor({state:"visible"});await desk.locator("#desk-retry").click();
+      await desk.waitForFunction(()=>document.querySelector("#desk-note")?.textContent?.includes("Reload this page"));
+      assert.equal(await desk.locator("#desk-retry").isVisible(),false);
+      assert.equal(await desk.locator("#staff button").first().isDisabled(),true);
+      await desk.locator("#desk summary").click();await desk.locator("#desk summary").click();
+      assert.equal(sdkAttempts,lastAttempts+2,"failure cannot cause an unbounded retry loop");
+    }finally{await staff.close();}
   });
 
   assert.deepEqual(browserErrors, [], "Generated app should have no uncaught browser errors");

@@ -1,6 +1,7 @@
-import { modes, resolveMode } from "../../src/lib/message-mode.ts";
+import { modes, workspaceAction } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { changedPlanAnswers, completePlanAnswers } from "../../src/lib/plan-answers.ts";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { bodyLimit } from "hono/body-limit";
@@ -19,9 +20,11 @@ import { enqueueJob, triggerWorker } from "../jobs.ts";
 import { getSetting } from "../settings.ts";
 import { entitlements, coinsUsedSince, hasFeature } from "../billing/entitlements.ts";
 import { applyOps, filesMap, restoreCheckpoint, createCheckpoint, normalizePath } from "../engine/files.ts";
-import { runStaticChecks, summarize } from "../engine/qa.ts";
+import { manualAcceptanceChecks, runStaticChecks, summarize } from "../engine/qa.ts";
 import { templateExportFiles, templateFileContent } from "../engine/template-export.ts";
-import { RESERVED_CONFIG, profileById } from "../engine/registry.ts";
+import { needsBrowserRouter, withBrowserRuntime } from "../infra/browser-router.ts";
+import { browserDbModule } from "../infra/browser-db-config.ts";
+import { RESERVED_CONFIG, RESERVED_ROUTER, profileById } from "../engine/registry.ts";
 import { attachmentType, isImageType, isTextType, validAttachmentBytes } from "../attachment-format.ts";
 import { resolveReferences } from "../attachments.ts";
 import { attachmentPath, BUILDER_DOCUMENT_BYTE_LIMIT, BUILDER_IMAGE_BYTE_LIMIT, BUILDER_PROMPT_LIMIT, BUILDER_REFERENCE_LIMIT } from "../../src/lib/attachment-limits.ts";
@@ -298,10 +301,47 @@ projectRoutes.post("/projects/:id/plan", rateLimit("ai", 20, 60_000), async (c) 
   return ok(c, { jobId: job.id, specId: spec.id }, 202);
 });
 
+const planAnswersInput = z.array(z.string().trim().max(600)).max(50);
+projectRoutes.post("/projects/:id/specs/:specId/replan", rateLimit("ai", 20, 60_000), async c => {
+  const u = userOf(c), projectId = c.req.param("id"), currentSpecId = c.req.param("specId");
+  const input = await body(c, z.object({ answers:planAnswersInput, maxCoins:z.number().int().min(0) }).strict());
+  const pricing = await getSetting("ai.pricing");
+  if (input.maxCoins < pricing.plan) throw conflict("The re-planning price changed. Review the price before confirming.");
+  if (input.answers.join("").length > 6000) throw bad("Shorten your answers before re-planning.");
+  await asUser(u.id, tx=>projectFor(tx,u.id,projectId,"write"));
+  const specId = randomUUID();
+  const key = idem(c);
+  const {job,duplicate} = await enqueueJob({
+    userId:u.id,projectId,kind:"plan",input:{specId},coins:pricing.plan,reason:"Re-plan with confirmed answers",origin:origin(c),
+    idempotencyKey:key ? createHash("sha256").update(JSON.stringify(["clarification-replan",projectId,currentSpecId,input.answers,key])).digest("hex") : null,
+    beforeTrigger:async (_jobId,tx)=>{
+      await tx.execute(sql`select id from projects where id = ${projectId} for update`);
+      await projectFor(tx,u.id,projectId,"write");
+      const [current] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId,projectId))
+        .orderBy(desc(projectSpecs.version)).limit(1).for("update");
+      if (!current || current.id!==currentSpecId || current.status!=="draft" || !current.architecture)
+        throw conflict("Reload the current draft before re-planning.");
+      const questions = current.requirements?.clarifications ?? [];
+      if (!completePlanAnswers(questions,input.answers)) throw bad("Choose or write an answer for every decision before re-planning.");
+      const revised = changedPlanAnswers(questions,input.answers);
+      if (!revised.length) throw bad("No answers changed. You can approve the current plan.");
+      const brief = {...(current.brief as Record<string,unknown>)};
+      const prior = Array.isArray(brief.confirmedClarifications) ? brief.confirmedClarifications as {question:string;answer:string}[] : [];
+      const confirmed = questions.map((q:{question:string},i:number)=>({question:q.question,answer:input.answers[i]}));
+      brief.confirmedClarifications = [...new Map([...prior,...confirmed].map(a=>[a.question,a])).values()];
+      if (JSON.stringify(brief.confirmedClarifications).length > 12_000) throw bad("The accumulated clarification answers are too long. Start a clean plan in Settings.");
+      delete brief.entryMaxCoins;
+      await tx.update(projectSpecs).set({status:"superseded"}).where(eq(projectSpecs.id,current.id));
+      await tx.insert(projectSpecs).values({ id:specId, projectId, version:current.version+1, brief });
+    },
+  });
+  return ok(c,{jobId:job.id,specId:(job.input as {specId:string}).specId,duplicate}, duplicate ? 200 : 202);
+});
+
 projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
   const u = userOf(c);
   const input = c.req.header("content-type")?.includes("application/json")
-    ? await body(c,z.object({answers:z.array(z.string().trim().max(600)).max(50).optional()})) : {};
+    ? await body(c,z.object({answers:planAnswersInput.optional()})) : {};
   const spec = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
     await tx.execute(sql`select id from projects where id=${project.id} for update`);
@@ -309,12 +349,18 @@ projectRoutes.post("/projects/:id/specs/:specId/approve", async (c) => {
     if (!s || !s.architecture || s.id!==c.req.param("specId") || s.status==="superseded") throw conflict("Reload the latest plan before building.");
     const questions=s.requirements?.clarifications??[];
     if(input.answers && (input.answers.length!==questions.length || input.answers.join("").length>6000)) throw bad("Review the questions or shorten your answers.");
-    const requirements=input.answers?.length ? {...s.requirements,clarifications:questions.map((q:any,i:number)=>({...q,answer:input.answers![i]||q.defaultAssumption}))}:s.requirements;
     if(s.status==="approved"){
       if(input.answers?.some((a,i)=>a && a!==questions[i].answer))throw conflict("Already approved. Refresh to see the saved answers.");
       return s;
     }
+    if (!completePlanAnswers(questions,input.answers ?? []))
+      throw bad("Choose or write an answer for every decision before approving the plan.");
+    if (changedPlanAnswers(questions,input.answers ?? []).length)
+      throw conflict("Your answers change this plan. Re-plan with these answers before building.");
     await tx.update(projectSpecs).set({ status: "superseded" }).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved")));
+    const requirements=input.answers?.length
+      ? {...s.requirements,clarifications:questions.map((q:any,i:number)=>({...q,answer:input.answers![i]}))}
+      :s.requirements;
     const [a] = await tx.update(projectSpecs).set({ status: "approved", approvedAt: new Date(), requirements }).where(eq(projectSpecs.id, s.id)).returning();
     return a;
   });
@@ -326,8 +372,8 @@ projectRoutes.post("/projects/:id/build", rateLimit("ai", 20, 60_000), async (c)
   const pricing = await getSetting("ai.pricing");
   const { project, spec } = await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    const [spec] = await tx.select().from(projectSpecs).where(and(eq(projectSpecs.projectId, project.id), eq(projectSpecs.status, "approved"))).orderBy(desc(projectSpecs.version)).limit(1);
-    if (!spec) throw bad("Approve the plan before building.");
+    const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
+    if (!spec || spec.status !== "approved") throw bad("Approve the latest plan before building.");
     const ent = await entitlements(tx, u.id);
     const r: any = await tx.execute(sql`select count(*)::int n from job_runs where user_id = ${u.id} and status in ('queued','running')`);
     if (Number((r.rows ?? r)[0].n) >= ent.plan.maxConcurrentRuns) throw payment(`Your package allows ${ent.plan.maxConcurrentRuns} concurrent run(s). Wait for the current one to finish.`);
@@ -351,7 +397,7 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
 
 projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), mode: z.enum(modes).optional(), references: ReferenceInput }));
+  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), mode: z.enum(modes).optional(), maxCoins: z.number().int().nonnegative().optional(), expectedAction:z.enum(["ask","plan","edit","system-plan"]).optional(), references: ReferenceInput }));
   const pricing = await getSetting("ai.pricing");
   const projectId = c.req.param("id");
   const requestKey = idem(c);
@@ -365,18 +411,49 @@ projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async 
     return job;
   });
   if (previous) return ok(c, { jobId: previous.id }, 202);
-  const mode = resolveMode(input.content, input.mode);
+  const { project: current } = await asUser(u.id, tx => projectFor(tx, u.id, projectId, "write"));
+  const mode = workspaceAction(input.content, input.mode, current.techProfile);
+  if (input.expectedAction && input.expectedAction !== mode) throw conflict("Project action changed. Reload and review what will happen before sending.");
+  const structural = mode === "system-plan";
+  const cost = structural ? pricing.plan : pricing.modify;
+  if ((structural && input.maxCoins === undefined) || (input.maxCoins !== undefined && input.maxCoins < cost))
+    throw conflict("Review the current AI Coin cost before sending. No job started.");
   const attachments = await resolveReferences(u.id, input.references);
-  const project = await asUser(u.id, async (tx) => {
-    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
-    if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
-    let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, project.id)).orderBy(asc(conversations.createdAt)).limit(1);
-    if (!conv) [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
-    await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId: project.id, role: "user", content: input.content }).onConflictDoNothing();
-    return project;
+  const specId = randomUUID();
+  const { job } = await enqueueJob({
+    userId:u.id, projectId, kind:structural ? "plan" : "modify",
+    input:structural ? { specId } : { mode, message:input.content, references:attachments.references, attachmentKeys:attachments.mediaKeys },
+    idempotencyKey:jobKey, coins:cost, reason:structural ? "Plan full-stack upgrade" : `${mode}: ${input.content.slice(0,60)}`, origin:origin(c),
+    beforeTrigger:async (_jobId,tx)=>{
+      await tx.execute(sql`select id from projects where id = ${projectId} for update`);
+      const { project } = await projectFor(tx,u.id,projectId,"write");
+      if (workspaceAction(input.content,input.mode,project.techProfile)!==mode) throw conflict("Project stack changed. Reload the workspace and review the action.");
+      const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
+      if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
+      if (structural || mode === "edit") {
+        const [latest] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId,projectId)).orderBy(desc(projectSpecs.version)).limit(1).for("update");
+        if (mode === "edit" && latest?.status === "draft" && latest.brief?.systemUpgradeRequest)
+          throw conflict("Review the pending full-stack upgrade first. No files changed.");
+        if (structural) {
+          const prior = (latest?.brief ?? {}) as {idea?:string;references?:typeof attachments.references;attachmentKeys?:string[]};
+          const idea = prior.idea ? `${input.content}\n\nPrevious project brief (keep compatible requirements; the new request supersedes conflicting static-only constraints):\n${prior.idea}` : input.content;
+          if (idea.length > BUILDER_PROMPT_LIMIT) throw bad("This request and the existing brief exceed the planning limit. Use Settings to prepare a combined brief.");
+          const references = [...(prior.references ?? []), ...attachments.references];
+          const attachmentKeys = [...new Set([...(prior.attachmentKeys ?? []), ...attachments.mediaKeys])];
+          if (references.length + attachmentKeys.length > BUILDER_REFERENCE_LIMIT) throw bad("Too many combined references. Use Settings to prepare a clean plan.");
+          await tx.update(projectSpecs).set({status:"superseded"}).where(and(eq(projectSpecs.projectId,projectId),eq(projectSpecs.status,"draft")));
+          await tx.insert(projectSpecs).values({
+            id:specId,projectId,version:(latest?.version ?? 0)+1,
+            brief:{idea,systemUpgradeRequest:input.content, references,attachmentKeys,
+              imageCount:attachments.images.length,documentCount:attachments.documents.length},
+          });
+        }
+      }
+      let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, projectId)).orderBy(asc(conversations.createdAt)).limit(1);
+      if (!conv) [conv] = await tx.insert(conversations).values({ projectId }).returning();
+      await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId, role:"user", content:input.content }).onConflictDoNothing();
+    },
   });
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { mode, message: input.content, references: attachments.references, attachmentKeys: attachments.mediaKeys }, idempotencyKey: jobKey, coins: pricing.modify, reason: `${mode}: ${input.content.slice(0, 60)}`, origin: origin(c) });
   return ok(c, { jobId: job.id }, 202);
 });
 
@@ -461,7 +538,7 @@ projectRoutes.put("/projects/:id/files", async (c) => {
   const limits = await getSetting("ai.limits");
   const res = await asUser(u.id, async (tx) => {
     const { project,level } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    if (normalizePath(input.path) === RESERVED_CONFIG) throw bad("kikoa.config.js is managed by KIKOA.");
+    if ([RESERVED_CONFIG, RESERVED_ROUTER].includes(normalizePath(input.path))) throw bad("This backend file is managed by KIKOA.");
     const path=normalizePath(input.path);
     await tx.execute(sql`select id from projects where id=${project.id} for update`);
     const active=await tx.select({id:jobRuns.id}).from(jobRuns).where(and(eq(jobRuns.projectId,project.id),inArray(jobRuns.status,["queued","running"]))).limit(1);
@@ -486,6 +563,7 @@ projectRoutes.put("/projects/:id/files", async (c) => {
 projectRoutes.delete("/projects/:id/files", async (c) => {
   const u = userOf(c);
   const path = normalizePath(c.req.query("path") ?? "");
+  if ([RESERVED_CONFIG, RESERVED_ROUTER].includes(normalizePath(path))) throw bad("This backend file is managed by KIKOA.");
   const limits = await getSetting("ai.limits");
   await asUser(u.id, async (tx) => {
     const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
@@ -532,7 +610,8 @@ projectRoutes.post("/projects/:id/tests/run", rateLimit("tests", 20, 60_000), as
     const { project } = await projectFor(tx, u.id, c.req.param("id"));
     const [spec] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId, project.id)).orderBy(desc(projectSpecs.version)).limit(1);
     const files = await filesMap(tx, project.id);
-    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []) });
+    const checks = runStaticChecks(files, { profile: project.techProfile ?? "static-web", social: socialFeatures((spec?.brief as any)?.idea), requiredPages: ((spec?.requirements as any)?.pages ?? []), requirements: spec?.status === "approved" ? spec.requirements : undefined, workflow: spec?.status === "approved" ? (spec.architecture as {workflow?:unknown} | null)?.workflow : undefined });
+    checks.push(...manualAcceptanceChecks(spec));
     const s = summarize(checks);
     const [row] = await tx.insert(testRuns).values({ projectId: project.id, status: s.status, checks, summary: s.summary }).returning();
     return row;
@@ -590,7 +669,10 @@ projectRoutes.post("/projects/:id/github", rateLimit("github", 6, 60_000), async
   });
   if (!Object.keys(files).length) throw bad("The project has no files yet.");
   let exportedFiles: Record<string, string>;
-  try { exportedFiles = templateExportFiles(files); }
+  try {
+    exportedFiles = templateExportFiles(files);
+    if (needsBrowserRouter(files)) exportedFiles = withBrowserRuntime(exportedFiles, browserDbModule(null));
+  }
   catch { throw bad("A private owner setup code appears in an export filename. Rename that file before syncing."); }
   const r = await syncToGitHub(u.id, { repo: input.repo, files: exportedFiles, message: `KIKOA sync: ${project.name}`, createPrivate: input.private });
   await asSystem((tx) => tx.update(projects).set({ settings: { ...(project.settings as any), github: { repo: r.repo, lastSha: r.sha, syncedAt: new Date().toISOString() } } }).where(eq(projects.id, project.id)));

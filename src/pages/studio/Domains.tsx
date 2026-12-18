@@ -47,7 +47,9 @@ export default function Domains() {
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusBadge status={d.status} /><span className="text-[12px] text-muted">SSL: {d.sslStatus}</span>
                     <Button size="sm" variant="outline" disabled={!eligible} loading={busy === `c${d.id}`} onClick={() => act(`c${d.id}`, () => api.post(`/domains/${d.id}/check`))}><RefreshCw className="size-3.5" />Verify</Button>
-                    {cfConnected && eligible && <Button size="sm" variant="outline" loading={busy === `p${d.id}`} onClick={async () => { const r = await act(`p${d.id}`, () => api.get(`/domains/${d.id}/cloudflare-plan`)); if (r) setPlan({ ...r, domain: d }); }}><Cloud className="size-3.5" />Cloudflare</Button>}
+                    {eligible && !d.hostingAttachedAt && d.ownershipVerifiedAt && d.dnsVerifiedAt &&
+                      <Button size="sm" disabled={!!busy} loading={busy === `a${d.id}`} onClick={() => act(`a${d.id}`,()=>api.post(`/domains/${d.id}/check`,{attach:true,hostname:d.hostname}))}>Attach {d.hostname}</Button>}
+                    {cfConnected && eligible && <Button size="sm" variant="outline" loading={busy === `p${d.id}`} onClick={async () => { const r = await act(`p${d.id}`, () => api.post(`/domains/${d.id}/cloudflare-plan`)); if (r) setPlan({ ...r, domain: d }); }}><Cloud className="size-3.5" />Cloudflare</Button>}
                     {eligible && !d.isPrimary && d.status === "connected" && <Button size="sm" variant="ghost" onClick={() => act(`s${d.id}`, () => api.post(`/domains/${d.id}/primary`))}>Make primary</Button>}
                     <Button size="sm" variant="ghost" aria-label="Remove domain" onClick={() => confirm(`Remove ${d.hostname} from KIKOA?`) && act(`r${d.id}`, () => api.del(`/domains/${d.id}`))}><Trash2 className="size-3.5" /></Button>
                   </div>
@@ -67,7 +69,8 @@ export default function Domains() {
                   </table>
                 </div>
                 {check?.hosting && <p className="text-[13px] mt-3 text-muted">Hosting: {check.hosting.message}{check.ssl?.error ? ` · HTTPS: ${check.ssl.error}` : check.ssl?.validTo ? ` · Certificate valid until ${check.ssl.validTo}` : ""}</p>}
-                {d.status !== "connected" && <p className="text-[12px] text-subtle mt-2">Add these records at your DNS provider (keep other records unchanged), then press Verify. Propagation can take from minutes up to 48 hours.</p>}
+                {check?.records?.some((r:any)=>r.detail) && <ul className="mt-2 space-y-1 text-[13px] text-warn">{check.records.filter((r:any)=>r.detail).map((r:any)=><li key={r.purpose}>{r.detail}</li>)}</ul>}
+                {d.status !== "connected" && <p className="text-[12px] text-subtle mt-2">Add and verify the DNS records, then approve attaching this domain to KIKOA Hosting. Use the existing KIKOA link while DNS or HTTPS is pending.</p>}
               </Card>
             );
           })}
@@ -80,9 +83,10 @@ export default function Domains() {
             <ul className="space-y-2">{plan.changes.map((c: any, i: number) => (
               <li key={i} className="border border-line rounded-lg p-2.5"><StatusBadge status={c.action === "none" ? "verified" : c.action === "conflict" ? "mismatch" : "pending"} />
                 <span className="ml-2 font-mono">{c.action.toUpperCase()} {c.record.type} {c.record.name} → {c.record.value}</span>
-                {c.before && <p className="text-subtle mt-1">Current value: {c.before}</p>}
+                {c.before && <p className="text-subtle mt-1">Current value: {c.before}{c.beforeProxied ? " · Proxied → DNS only" : ""}</p>}
                 {c.action === "conflict" && <p className="text-bad mt-1">Conflicts with existing {c.existing.map((e: any) => `${e.type} ${e.content}`).join(", ")}. Resolve it manually in Cloudflare.</p>}</li>))}</ul>
             {plan.approvalId ? <Button loading={busy === "apply"} onClick={async () => { if (await act("apply", () => api.post(`/domains/${plan.domain.id}/cloudflare-apply`, { approvalId: plan.approvalId }))) { toast("ok", "DNS records applied. Verify in a few minutes."); setPlan(null); } }}>Approve and apply changes</Button>
+              : plan.changes.some((c:any)=>c.action==="conflict") ? <Notice tone="warn">No changes can be applied until you review the conflict.</Notice>
               : <Notice tone="ok">No changes needed in Cloudflare.</Notice>}
           </div>
         )}

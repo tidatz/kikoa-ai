@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { Database, ShieldCheck, RefreshCw, Play, KeyRound } from "lucide-react";
 import { Button, Card, Empty, ErrorNote, Input, Label, Modal, Notice, SectionTitle, Select, Spinner, StatusBadge, Tabs, useApi, useToast } from "../../components/ui";
 import { api, fmtDate } from "../../lib/api";
@@ -12,15 +12,20 @@ export default function Databases() {
   const [create, setCreate] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const connected = caps?.databaseProviders?.[0]?.available;
+  const [params] = useSearchParams();
+  const scope = params.get("setup") === "development" && /^[a-f0-9-]{36}$/i.test(params.get("project") ?? "")
+    ? params.get("project")! : "";
+  const scoped = scope ? (data ?? []).filter(db => db.projectId === scope && db.environment === "development") : data;
   return (
     <div className="fade-in">
       <SectionTitle title="Databases" desc="Managed PostgreSQL for your projects through Supabase, with SQL migrations and Row Level Security. A database is shown active only after KIKOA connects to it and runs a live query."
-        action={<Button disabled={!connected} onClick={() => setCreate(true)}><Database className="size-4" />Add database</Button>} />
+        action={<Button disabled={!connected || (!!scope && !!scoped?.length)} onClick={() => setCreate(true)}><Database className="size-4" />{scope ? "Connect existing database" : "Add database"}</Button>} />
       {caps && !connected && <Notice tone="warn">Connect your Supabase account first: create a personal access token at supabase.com → Account → Access Tokens, then add it in <Link to="/app/settings" className="text-cyan">Settings → Integrations</Link>. Databases are created in your own Supabase organization.</Notice>}
+      {scope && <Notice>Development only. Connect a dedicated existing Supabase project, then open its Migrations tab. This guided path will not create a new Supabase project or target production. <Link to={`/app/projects/${scope}`} className="text-cyan underline">Back to workspace</Link></Notice>}
       <ErrorNote error={error} />
       <div className="mt-4 grid gap-3">
-        {loading ? <Spinner /> : !data?.length ? <Card><Empty icon={<Database className="size-8" />} title="No databases" desc="Projects on the full-stack profile store data in Supabase. Add a development database to start, and a production one before publishing." /></Card> :
-          data.map((d) => (
+        {loading ? <Spinner /> : !scoped?.length ? <Card><Empty icon={<Database className="size-8" />} title="No databases" desc="Projects on the full-stack profile store data in Supabase. Add a development database to start, and a production one before publishing." /></Card> :
+          scoped.map((d) => (
             <Card key={d.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
               <div><p className="font-medium">{d.projectName} <span className="text-muted font-normal">· {d.environment}</span></p>
                 <p className="text-[12px] text-subtle font-mono">{d.name}{d.region ? ` · ${d.region}` : ""}{d.verifiedAt ? ` · verified ${fmtDate(d.verifiedAt)}` : ""}</p>
@@ -29,16 +34,16 @@ export default function Databases() {
             </Card>
           ))}
       </div>
-      <CreateDb open={create} onClose={() => setCreate(false)} onDone={() => { setCreate(false); reload(); }} />
-      <DbDetail id={open} onClose={() => { setOpen(null); reload(); }} />
+      {create && <CreateDb key={scope || "all"} scope={scope} open={create} onClose={() => setCreate(false)} onDone={() => { setCreate(false); reload(); }} />}
+      <DbDetail key={open ?? "closed"} id={open} guided={Boolean(scope)} onClose={() => { setOpen(null); reload(); }} />
     </div>
   );
 }
 
-function CreateDb({ open, onClose, onDone }: any) {
+function CreateDb({ open, onClose, onDone, scope }: { open: boolean; onClose: () => void; onDone: () => void; scope: string }) {
   const { data: projects } = useApi<any[]>(open ? "/projects" : null);
-  const { data: orgs, error: orgErr } = useApi<any[]>(open ? "/supabase/organizations" : null);
-  const [f, setF] = useState({ projectId: "", environment: "development", mode: "create", organizationId: "", region: "eu-central-1", projectRef: "" });
+  const { data: orgs, error: orgErr } = useApi<any[]>(open && !scope ? "/supabase/organizations" : null);
+  const [f, setF] = useState({ projectId: scope, environment: "development", mode: scope ? "existing" : "create", organizationId: "", region: "eu-central-1", projectRef: "" });
   const [busy, setBusy] = useState(false); const [approval, setApproval] = useState<string | null>(null);
   const toast = useToast();
   const set = (k: string, v: string) => setF({ ...f, [k]: v });
@@ -61,9 +66,9 @@ function CreateDb({ open, onClose, onDone }: any) {
           } catch (err) { toast("bad", (err as Error).message); } finally { setBusy(false); }
         }}>
           <ErrorNote error={orgErr} />
-          <label className="block"><Label>Project</Label><Select required value={f.projectId} onChange={(e) => set("projectId", e.target.value)}><option value="">Select</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</Select></label>
+          {scope ? <p className="text-muted">Project: {projects?.find(p => p.id === scope)?.name ?? "Selected workspace"} · Development only</p> : <><label className="block"><Label>Project</Label><Select required value={f.projectId} onChange={(e) => set("projectId", e.target.value)}><option value="">Select</option>{(projects ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</Select></label>
           <label className="block"><Label>Environment</Label><Select value={f.environment} onChange={(e) => set("environment", e.target.value)}><option value="development">Development</option><option value="production">Production</option></Select></label>
-          <label className="block"><Label>Source</Label><Select value={f.mode} onChange={(e) => set("mode", e.target.value)}><option value="create">Create a new Supabase project</option><option value="existing">Connect an existing Supabase project</option></Select></label>
+          <label className="block"><Label>Source</Label><Select value={f.mode} onChange={(e) => set("mode", e.target.value)}><option value="create">Create a new Supabase project</option><option value="existing">Connect an existing Supabase project</option></Select></label></>}
           {f.mode === "create" ? (<>
             <label className="block"><Label>Supabase organization</Label><Select required value={f.organizationId} onChange={(e) => set("organizationId", e.target.value)}><option value="">Select</option>{(orgs ?? []).map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</Select></label>
             <label className="block"><Label>Region</Label><Select value={f.region} onChange={(e) => set("region", e.target.value)}>{REGIONS.map((r) => <option key={r}>{r}</option>)}</Select></label>
@@ -75,9 +80,9 @@ function CreateDb({ open, onClose, onDone }: any) {
   );
 }
 
-function DbDetail({ id, onClose }: { id: string | null; onClose: () => void }) {
+function DbDetail({ id, onClose, guided }: { id: string | null; onClose: () => void; guided?: boolean }) {
   const { data, loading, error, reload } = useApi<any>(id ? `/databases/${id}` : null);
-  const [tab, setTab] = useState<"tables" | "migrations" | "connection" | "health">("tables");
+  const [tab, setTab] = useState<"tables" | "migrations" | "connection" | "health">(guided ? "migrations" : "tables");
   const [busy, setBusy] = useState<string | null>(null);
   const toast = useToast();
   const act = async (k: string, fn: () => Promise<any>, msg: string) => { setBusy(k); try { await fn(); toast("ok", msg); reload(); } catch (e) { toast("bad", (e as Error).message); } finally { setBusy(null); } };

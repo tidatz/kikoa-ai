@@ -1,3 +1,4 @@
+import { hasBrowserCredential } from "./browser-source-safety.ts";
 import {previewObserver} from "./preview-observer.ts";
 import { isPublicProjectFile } from "./public-project-files.ts";
 import { RESERVED_CONFIG } from "../engine/registry.ts";
@@ -33,6 +34,11 @@ export function serveProjectFiles(files: Record<string, string>, subpath: string
   // A sandbox has an opaque origin; its own ES modules must load without credentials.
   if (opts.sandboxed && status === 200 && ext !== "html") headers["access-control-allow-origin"] = "*";
   let content = files[found];
+  if (hasBrowserCredential(content)) {
+    return new Response("A private credential was blocked in this browser asset. Remove it and use your server-side environment.", {
+      status: 503, headers: { ...headers, "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" },
+    });
+  }
   if (/PRIVATE\s+OWNER\s+SETUP\s+CODE/i.test(content)
     || templateBootstrapCodes(files).some(code => content.toLowerCase().includes(code) || found!.toLowerCase().includes(code))) {
     return new Response("Private owner setup material must be removed from browser assets before previewing or publishing.",

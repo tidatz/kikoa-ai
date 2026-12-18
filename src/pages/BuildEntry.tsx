@@ -9,13 +9,22 @@ import { COIN_TOP_UP_PATH } from "../lib/coin-top-up";
 import { api, ApiError } from "../lib/api";
 import { clearEntry, continueUrl, emptyEntry, readEntry, saveEntry, type EntryDraft } from "../lib/entry-draft";
 import { ENTRY_TEMPLATES, type EntryTemplate } from "../lib/entry-templates";
-import { starterSource } from "../lib/starter-source";
 import EntryRecent from "../components/EntryRecent";
 import AttachmentPicker, { prepareBuilderAttachments, uploadBuilderAttachments, type AttachmentSelection } from "../components/AttachmentPicker";
 import { BUILDER_PROMPT_LIMIT } from "../lib/attachment-limits";
 import { readEntryFiles, saveEntryFiles } from "../lib/entry-files";
 import "./Entry.css";
 
+const templateArtwork = new Set(["zuri","soko","flowdesk","stockroom"]);
+const systemDetails: Record<EntryTemplate["id"], [string,string]> = {
+  zuri:["Maombi ya chumba yanahifadhiwa. Mapokezi yana akaunti ya kuthibitisha au kukataa maombi; chumba kilekile hakiwezi kuthibitishwa mara mbili kwa tarehe zinazogongana.","Room requests persist. Signed-in staff confirm or decline them; the same room cannot be confirmed for overlapping dates."],
+  soko:["Orodha ya bidhaa, kikapu, maombi ya oda yanayohifadhiwa na usimamizi wa bidhaa. Hatua ya oda haitoi malipo.","Product catalogue, cart, persistent order requests and product management. An order request does not charge the customer."],
+  flowdesk:["Hifadhi kampuni, mawasiliano, hatua za mauzo na tarehe za kufuatilia kwa timu yako.","Store companies, contacts, sales stages and follow-up dates for your team."],
+  stockroom:["Hifadhi katalogi ya SKU na mabadiliko ya stoo. Mfumo haukubali kutoa zaidi ya kiasi kilichopo.","Store SKUs and inventory movements. Stock cannot fall below zero."],
+  relay:["Hifadhi ratiba za kazi, mihimili ya hatua na kumbukumbu za utekelezaji. Ratiba otomatiki huhitaji usanidi wake.","Store task workflows and execution logs. Scheduled runs require separate setup."],
+  payline:["Hifadhi ankara na miamala. Malipo halisi yanahitaji akaunti yako ya Snippe na usanidi wake.","Store invoices and transactions. Live payments require your own configured Snippe account."],
+  baraza:["Akaunti za wanachama, machapisho na ujumbe binafsi unaohifadhiwa.","Member accounts, posts and persistent private messages."],
+};
 const WorkflowGallery=lazy(()=>import("../components/WorkflowGallery"));
 const nextParam = encodeURIComponent(continueUrl);
 export default function BuildEntry() {
@@ -194,6 +203,9 @@ function BuildScreen() {
     else { if (!persisted) setStatus("This browser is blocking local storage. Allow it so your idea survives email confirmation."); opener.current = sendButton.current; setIntro(true); }
   };
 
+  const copyLocked=signedIn && !!me && !me.features.includes("database");
+  const databaseNotice=sw?"Template ya mfumo inahitaji kifurushi chenye database. Hakuna mradi ulioundwa.":"A system template requires a plan with database access. No project was created.";
+  const copyLabel=!signedIn?(sw?"Ingia ili kutumia template":"Sign in to use template"):(sw?"Tumia template":"Use template");
   const [copyFailure,failCopy]=useState("");
   const autoCopy=useRef(false);
   const useTemplate = useCallback(async (template:string,existing?:string) => {
@@ -204,6 +216,7 @@ function BuildScreen() {
       return;
     }
     if(!me)return;
+    if(!me.features.includes("database")){setTemplateError(databaseNotice);failCopy(databaseNotice);return;}
     submitting.current=true;
     setBusy(true);setTemplateError("");failCopy("");
     const id=existing??(copyId.current?.template===template?copyId.current.id:crypto.randomUUID());
@@ -213,10 +226,13 @@ function BuildScreen() {
       finishCopy(id);
       nav("/app/projects/"+result.project.id,{replace:true});
     }catch(e){
-      const message=e instanceof Error?e.message:"Unable to copy template.";
+      const legacy=e instanceof ApiError && e.code==="starter_legacy_copy";
+      if(legacy){finishCopy(id);copyId.current=null;}
+      const message=legacy?(sw?"Ombi hilo lilitengeneza muonekano pekee. Chagua template ya mfumo tena.":"That request created a visual-only copy. Choose the system template again.")
+        :e instanceof ApiError && e.details?.reason==="database_required" ? databaseNotice : e instanceof Error?e.message:"Unable to copy template.";
       setTemplateError(message);failCopy(message);
     }finally{submitting.current=false;setBusy(false)}
-  },[ready,signedIn,me,nav]);
+  },[ready,signedIn,me,nav,databaseNotice]);
   useEffect(()=>{
     if(!ready||!signedIn||!me||!params.has("copy")||autoCopy.current)return;
     autoCopy.current=true;
@@ -241,7 +257,7 @@ function BuildScreen() {
         </details>
       </div> : <div className="k-entry-account"><Link to="/pricing" className="k-entry-pricing">Pricing</Link><Link className="k-entry-signin" to={`/login?next=${encodeURIComponent("/build")}`}>Sign in</Link></div>}
     </div></header>
-    {copyFailure&&!preview&&<div role="alert" className="k-copy-error">{copyFailure} {copyId.current&&<button disabled={busy} onClick={()=>void useTemplate(copyId.current!.template,copyId.current!.id)}>{sw?"Jaribu tena":"Retry copy"}</button>}</div>}
+    {copyFailure&&!preview&&<div role="alert" className="k-copy-error">{copyFailure} {copyLocked&&<Link to="/pricing">{sw?"Angalia vifurushi":"View plans"}</Link>} {copyId.current&&!copyLocked&&<button disabled={busy} onClick={()=>void useTemplate(copyId.current!.template,copyId.current!.id)}>{sw?"Jaribu tena":"Retry copy"}</button>}</div>}
     {busy&&copyId.current&&!preview&&<div role="status" className="k-copy-error">{sw?"Inanakili mradi…":"Copying project…"}</div>}
     <section className="k-entry-hero">
       <div className="k-entry-stage">
@@ -292,7 +308,7 @@ function BuildScreen() {
     </section>
     <EntryRecent enabled={ready && signedIn} sw={sw} />
     <section className="k-gallery" id="templates" aria-labelledby="k-gallery-title">
-      <div className="k-library-head"><h2 id="k-gallery-title">{sw ? "Anza na template" : "Start from a template"}</h2>
+      <div className="k-library-head"><h2 id="k-gallery-title">{sw ? "Template za mifumo" : "System templates"}</h2>
       <input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder={sw ? "Tafuta template…" : "Search templates…"} aria-label="Search templates" /></div>
       <div className="k-filter" aria-label="Filter templates">
         {["All","Websites","Apps"].map(f => <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>{f}</button>)}
@@ -300,7 +316,7 @@ function BuildScreen() {
       <div className="k-entry-grid">
         {ENTRY_TEMPLATES.filter(t => (filter === "All" || t.category === filter) && [t.name,t.kind,t.idea].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map(t => <div className="k-showcase" key={t.id}>
           <div className="k-thumb" aria-hidden="true" inert>
-            <iframe title={t.name} tabIndex={-1} sandbox="" loading="lazy" srcDoc={starterSource(t.id).split("<script")[0]+"</body></html>"} />
+            {templateArtwork.has(t.id) ? <img src={"/kikoa/"+t.id+".webp"} alt="" loading="lazy"/> : <div className="k-system-cover"><strong>{t.name}</strong><span>{t.kind}</span></div>}
           </div>
           <button className="k-template" type="button" onClick={e => { opener.current = e.currentTarget; setTemplateError(""); setPreview(t); }}>
           <span className="k-template-line"><strong>{t.name}</strong><ArrowRight aria-hidden size={17} /></span>
@@ -308,16 +324,21 @@ function BuildScreen() {
         </button></div>)}
         <p className="k-empty" role="status">{sw ? "Hakuna template ya kundi hili." : "No matching project templates."}</p>
       </div>
-      {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={id=>void useTemplate(id)}/></Suspense>}
+      {filter!=="Websites" && <Suspense fallback={null}><WorkflowGallery search={search} sw={sw} choose={id=>void useTemplate(id)} copyLocked={copyLocked} copyLabel={copyLabel} copyReady={ready && (!signedIn || !!me) && !busy}/></Suspense>}
     </section>
     <footer className="k-entry-foot"><Link to="/pricing">Pricing</Link><Link to="/terms">Terms</Link><Link to="/privacy">Privacy</Link></footer>
     <dialog ref={dialog} className={`k-entry-dialog ${preview ? "k-entry-preview" : ""}`} onCancel={e => { e.preventDefault(); close(); }} aria-labelledby="k-dialog-title">
       <div className="k-entry-dialog-head"><div><h2 id="k-dialog-title">{preview?.name ?? "Create an account to build your project."}</h2>{preview && <p>{preview.kind}</p>}</div>
         <button type="button" className="k-close" onClick={close} aria-label="Close"><X size={22} /></button></div>
       {preview ? <>
-        <iframe className="k-entry-live-preview" title={`${preview.name} interactive template preview`} sandbox="allow-scripts allow-forms" srcDoc={starterSource(preview.id)} />
+        <div className="k-system-details">
+          {templateArtwork.has(preview.id) && <img src={"/kikoa/"+preview.id+".webp"} alt={sw?"Picha ya muundo wa template":"Illustration of the template layout"}/>}
+          <h3>{sw?"Unachopata ukinakili":"What the copy includes"}</h3>
+          <p>{systemDetails[preview.id][sw?0:1]}</p>
+        </div>
         {templateError && <p role="alert">{templateError}</p>}
-        <footer><p className="k-preview-note">{!signedIn ? "Sign in to copy this project. Database access depends on your plan." : me?.features.includes("database") ? "Copy includes backend files. Connect a database to save real data." : "Your plan copies the visual preview only. No database is created."}</p><button className="k-primary" type="button" disabled={!ready || busy} onClick={() => void useTemplate(preview.id)}>{busy ? "Opening template…" : sw?"Tumia template":"Use template"} <ArrowRight size={16} /></button></footer>
+        <footer><p className="k-preview-note">{copyLocked?databaseNotice:sw?"Inahitaji kifurushi chenye database. Baada ya kunakili, unganisha Supabase na tumia migrations kabla ya kuhifadhi data halisi.":"Requires a plan with database access. After copying, connect Supabase and apply migrations before storing live data."}</p>
+        {copyLocked?<Link to="/pricing">{sw?"Angalia vifurushi":"View plans"}</Link>:<button className="k-primary" type="button" disabled={!ready || busy || (signedIn&&!me)} onClick={() => void useTemplate(preview.id)}>{busy ? (sw?"Inanakili…":"Copying…") : copyLabel} <ArrowRight size={16} /></button>}</footer>
       </> : intro ? <>
         <p className="k-auth-note">Your idea, template and any attachments stay in this browser until you sign in. Open the confirmation link here to continue. {price !== null && (planOnly ? `Plan only · ${planPrice} AI Coins.` : `Planning and the first build use up to ${price} AI Coins.`)}</p>
         <footer><Link className="k-primary" to={`/register?next=${nextParam}`}>Create an account</Link><Link to={`/login?next=${nextParam}`}>Sign in</Link></footer>

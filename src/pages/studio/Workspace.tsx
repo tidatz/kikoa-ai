@@ -1,5 +1,5 @@
 import "./Modes.css";
-import { modes, resolveMode, type Mode } from "../../lib/message-mode";
+import { modes, workspaceAction, type Mode } from "../../lib/message-mode";
 import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
@@ -16,6 +16,12 @@ import AttachmentPicker, { uploadBuilderAttachments, type BuilderAttachment, typ
 import { Badge, Button, Card, Input, Label, Modal, Notice, Select, Spinner, StatusBadge, Tabs, Textarea, cx, useApi, useToast } from "../../components/ui";
 
 import "./Workspace.css";
+import { RuntimeGuide } from "./RuntimeGuide";
+import { BackendPermission } from "./BackendPermission";
+import { backendReasons } from "../../lib/backend-permission";
+import { changedPlanAnswers, completePlanAnswers, type PlanDecision } from "../../lib/plan-answers";
+import { PlanDecisions } from "./PlanDecisions";
+import { hasCheckedPreview, requiresReleaseReview, REVIEW_CASES, type CaseId } from "../../lib/release-review";
 
 
 
@@ -152,7 +158,7 @@ function WorkspaceView({ id }: { id?: string }) {
   const onDone = useCallback(() => { reload(); reloadMsgs(); refreshMe(); setPreviewKey((k) => k + 1); }, [reload, reloadMsgs, refreshMe]);
   const job = useJobStream(activeJobId, onDone);
   const waitingForFirstBuild = data?.project.status === "plan_ready" && !activeJobId &&
-    typeof data?.spec?.brief?.entryMaxCoins === "number" && !data?.spec?.requirements?.clarifications?.length;
+    typeof data?.spec?.brief?.entryMaxCoins === "number" && !data?.spec?.requirements?.clarifications?.length && !backendReasons(data?.spec).length;
   useEffect(() => {
     if (!waitingForFirstBuild) return;
     const timer = setInterval(() => { reload(); reloadMsgs(); }, 2000);
@@ -181,6 +187,12 @@ function WorkspaceView({ id }: { id?: string }) {
   const statusLine = checkpoint != null ? `Checkpoint #${checkpoint}` : busy ? "Working…" : hasFiles ? "Files saved" : "No files yet";
   const homePath = files.some((f: {path: string}) => f.path === "index.html");
   const previewLabel = homePath ? "Homepage" : "Project preview";
+  const zuri = project.settings?.starter?.id === "zuri" || spec?.brief?.entryTemplate === "zuri";
+  const hasBackend = zuri || project.techProfile === "static-supabase" || spec?.architecture?.database?.required === true;
+  const development = data.databases?.find((db: any) => db.environment === "development");
+  const runtimeRevision = `${versions?.[0]?.id ?? ""}:${development?.id ?? ""}:${development?.status ?? ""}`;
+  let sw = false;
+  try { sw = localStorage.getItem("kikoa.language") === "sw"; } catch { /* use default */ }
 
   function onTabKey(e: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next = index;
@@ -230,10 +242,12 @@ function WorkspaceView({ id }: { id?: string }) {
         </section>
         <section className="workspace-chat" id="workspace-panel-chat" role="region" aria-label="Project chat">
           <CenterPanel key={project.id} data={data} messages={messages ?? []} job={job} pricing={pricing} canWrite={canWrite} busy={busy} balance={me?.balance ?? 0}
-            connectorContext={connectorContext} preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
+            connectorContext={connectorContext} backendEligible={!!me?.features.includes("database")} swUI={sw} onBackendConnected={() => { reload(); reloadPreview(); }} preview={preview.info} previewLabel={previewLabel} onPreview={showPreview} visibleTab={mobileTab}
             onChanged={() => { reload(); reloadMsgs(); refreshMe(); }} toast={toast} />
         </section>
         <section className="workspace-preview" id="workspace-panel-preview" role="region" aria-label="Project preview" ref={previewPanelRef} tabIndex={-1}>
+          {hasFiles && hasBackend && <RuntimeGuide key={"runtime:" + project.id} projectId={project.id} isZuri={zuri} canAdmin={access === "admin"}
+            revision={runtimeRevision} backendStatus={development?.status} sw={sw} onVerified={reloadPreview} />}
           <PreviewPanel onEdit={canWrite && !busy && files.some((f:{path:string})=>/\.html?$/i.test(f.path)) ? ()=>setVisual(true):undefined} key={project.id} hasFiles={hasFiles} preview={preview} revision={revision} onRefresh={reloadPreview} />
         </section>
         <section className="workspace-logs" id="workspace-panel-logs" role="region" aria-label="Project logs">
@@ -245,7 +259,7 @@ function WorkspaceView({ id }: { id?: string }) {
         paths={files.map((f:{path:string})=>f.path).filter((p:string)=>/\.html?$/i.test(p))}
         onClose={()=>setVisual(false)} onSaved={()=>{setVisual(false);reload();reloadPreview();toast("ok","Edit saved. Run checks before publishing.")}}/></Suspense>}
       <FileEditor key={openFile??""} projectId={project.id} path={openFile} canWrite={canWrite && !busy} onClose={() => setOpenFile(null)} onSaved={() => { reload(); reloadPreview(); }} />
-      <PublishModal preset={publishTarget} open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
+      <PublishModal preset={publishTarget} open={publishOpen} onClose={() => setPublishOpen(false)} project={project} versions={versions} latestTest={latestTest} spec={spec} files={files} access={access} sw={sw} onDone={() => { setPublishOpen(false); reload(); setBottom("deploys"); setMobileTab("logs"); }} />
       <ConnectorsModal projectId={project.id} canAdmin={access === "admin"} open={connectorsOpen} onClose={() => setConnectorsOpen(false)}
         onUpdated={reload}
         onPublish={(provider, targetId) => { setConnectorsOpen(false); setPublishTarget({ provider, targetId }); setPublishOpen(true); }}
@@ -301,7 +315,7 @@ function LeftPanel({ data, onOpen }: { data: any; onOpen: (p: string) => void })
 
 /* ---------------------------------------------------------------- center */
 
-function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab, connectorContext }: any) {
+function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, onChanged, toast, preview, previewLabel, onPreview, visibleTab, connectorContext, backendEligible, swUI, onBackendConnected }: any) {
   const { project, spec } = data;
   const [text, setText] = useState("");
   useEffect(() => {
@@ -321,8 +335,9 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const transcript = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
   const [mode,setMode] = useState<Mode>("auto");
-  const action = resolveMode(text, mode);
-  const sw = /\b(je|nini|hii|jinsi|naomba|nataka|kwa|unaweza|usibadilishe|badilisha|ongeza|rekebisha|nipe|eleza|nieleze|tengeneza|weka|panga|andaa)\b/i.test(text);
+  const action = workspaceAction(text, mode, project.techProfile);
+  const messageCost = action === "system-plan" ? (pricing?.plan ?? 1) : (pricing?.modify ?? 1);
+  const sw = swUI || /\b(je|nini|hii|jinsi|naomba|nataka|kwa|unaweza|usibadilishe|badilisha|ongeza|rekebisha|nipe|eleza|nieleze|tengeneza|weka|panga|andaa)\b/i.test(text);
   const titleId = "workspace-chat-message";
   useEffect(() => {
     if (stickBottom.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
@@ -351,8 +366,8 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const send = async (e: FormEvent) => {
     e.preventDefault();
     const content = text.trim();
-    if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
-    const payload = { content, mode, references: attachments.map(({ key }) => ({ key })) };
+    if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < messageCost) return;
+    const payload = { content, mode, expectedAction:action, maxCoins:messageCost, references: attachments.map(({ key }) => ({ key })) };
     const body = JSON.stringify(payload);
     if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
     submitLock.current = true;
@@ -391,7 +406,10 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
         ))}
         {canPreview && !assistantPreview && previewCard()}
         {!messages.length && !hasFiles && !busy && !showPlan && <p className="workspace-chat-empty">Project messages and build updates will appear here.</p>}
-        {showPlan && <PlanCard key={spec.id} data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
+        {spec?.id && backendReasons(spec).length > 0 && <BackendPermission key={"backend-permission:" + spec.id} projectId={project.id} spec={spec}
+          development={data.databases?.find((d: any) => d.environment === "development")}
+          eligible={backendEligible} canAdmin={data.access === "admin"} sw={swUI} onConnected={onBackendConnected} />}
+        {showPlan && <PlanCard key={spec.id} sw={swUI} data={data} pricing={pricing} canWrite={canWrite} busy={busy} balance={balance} onChanged={onChanged} toast={toast} />}
         {(job || busy) && <Progress job={job} />}
         {!busy && lastJob?.status === "failed" && lastJob.kind === "build" && canWrite && (
           <Card className="p-4">
@@ -411,9 +429,10 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
             {modes.map(m=><button key={m} type="button" aria-pressed={mode===m} disabled={busy||sending} onClick={()=>setMode(m)}>{m}</button>)}
           </div>
           <p className="kmode-action" role="status">{!text.trim() && mode==="auto" ? "Auto chooses Ask, Plan or Edit as you type." :
+            action==="system-plan" ? (sw ? "Full-stack · Andaa mpango wa mfumo; hakuna faili zitabadilika bado." : "Full-stack · Prepare an upgrade plan; no files change yet.") :
             action==="edit" ? (sw ? "Edit · Itabadilisha mafaili" : "Edit · Changes project files") :
             action==="plan" ? (sw ? "Plan · Mpango pekee" : "Plan · Proposal only") :
-            (sw ? "Ask · Jibu bila kubadili mafaili" : "Ask · Read only")}</p>
+            (sw ? "Ask · Jibu bila kubadili mafaili" : "Ask · Read-only for this message")}</p>
           {attachments.length > 0 && <ul className="workspace-attachments" aria-label="Attached references">
             {attachments.map(ref=><li key={ref.key}><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden="true" size={15} /></button></li>)}
           </ul>}
@@ -426,14 +445,14 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
               <AttachmentPicker className="workspace-attach-button" onSelect={upload}
                 disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT} />
               <p className="workspace-compose-meta" id="workspace-compose-meta">
-                <span>{pricing?.modify ?? 1} AI Coin per message</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
+                <span>{messageCost} AI {messageCost===1 ? "Coin" : "Coins"}{action==="system-plan" ? (sw ? " kwa mpango tu" : " for the plan only") : ""}</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
               </p>
-              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label={`Send ${action} request`}>
+              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < messageCost} aria-label={`Send ${action} request`}>
                 {sending ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Send size={19} aria-hidden="true" />}
               </button>
             </div>
           </div>
-          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
+          {balance < messageCost && <p className="workspace-compose-hint">Not enough AI Coins. <Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
           {uploading && <p className="workspace-compose-hint" role="status">Uploading your references…</p>}
         </form>
       )}
@@ -468,14 +487,23 @@ function RePlan({ project, spec, pricing, onChanged, toast }: any) {
   );
 }
 
-function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast }: any) {
+function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast, sw }: any) {
   const { spec, project } = data;
   const req = spec.requirements ?? {}; const arch = spec.architecture ?? {};
-  const [answers,answer]=useState<string[]>(()=> (req.clarifications??[]).map((c:any)=>c.answer??""));
+  const questions: PlanDecision[] = req.clarifications ?? [];
+  const [answers,answer]=useState<string[]>(()=>questions.map(c=>spec.status === "approved" ? c.answer ?? "" : ""));
   const [working, setWorking] = useState(false);
+  const allAnswered = spec.status === "approved" || completePlanAnswers(questions, answers);
+  const revised = spec.status === "draft" && changedPlanAnswers(questions, answers).length > 0;
+  const cost = revised ? (pricing?.plan ?? 1) : (pricing?.build ?? 3);
   const build = async () => {
+    if (working || busy || !allAnswered) return;
     setWorking(true);
     try {
+      if (revised) {
+        await api.post(`/projects/${project.id}/specs/${spec.id}/replan`,{answers,maxCoins:cost},{idempotent:true});
+        onChanged(); return;
+      }
       if (spec.status !== "approved") await api.post(`/projects/${project.id}/specs/${spec.id}/approve`,{answers});
       await api.post(`/projects/${project.id}/build`, {}, { idempotent: true });
       onChanged();
@@ -488,25 +516,26 @@ function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast }: 
       <div className="grid sm:grid-cols-2 gap-4 mt-4 text-[13px]">
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Pages</p><ul className="space-y-0.5">{(req.pages ?? []).map((p: any) => <li key={p.path}>{p.name} <span className="text-subtle font-mono">{p.path}</span></li>)}</ul></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Key features</p><ul className="space-y-0.5">{(req.features ?? []).map((f: any) => <li key={f.name}>{f.name} <span className="text-subtle">· {f.priority}</span></li>)}</ul></div>
-        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{arch.techProfile === "static-supabase" ? (sw ? "Mfumo kamili + Supabase PostgreSQL" : "Full-stack web app + Supabase PostgreSQL") : data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
       </div>
-      {(req.clarifications ?? []).length > 0 && (
-        <div className="mt-4 space-y-2"><p className="text-subtle uppercase tracking-wider text-[11px]">Review assumptions before building</p>
-          {req.clarifications.map((c:any,i:number)=><label key={i} className="block text-sm">{c.question}
-            <span className="block text-muted">Default · {c.defaultAssumption}</span>
-            <input className="w-full bg-navy-950 border border-line rounded-lg px-3 py-2" placeholder="Override the default or leave blank" aria-label={c.question} value={answers[i]??""} maxLength={600}
-              disabled={!canWrite||working||busy||spec.status==="approved"} onChange={e=>answer(a=>a.map((v,j)=>i===j?e.target.value:v))}/>
-          </label>)}</div>
-      )}
+      {arch.workflow?.operation?.name && <div className="mt-4 text-[13px]" aria-label={sw ? "Mtiririko wa mfumo" : "System workflow"}>
+        <p className="font-medium">{arch.workflow.action}</p>
+        <p className="text-muted break-words">{arch.workflow.page} → {arch.workflow.operation.name} → {arch.workflow.table}</p>
+        <p className="text-muted mt-1">{sw ? "Jaribio linalohitajika" : "Verification still required"}: {arch.workflow.verification}</p>
+      </div>}
+      <PlanDecisions questions={questions} answers={answers} sw={sw}
+        disabled={!canWrite || working || busy || spec.status === "approved"}
+        onAnswer={(i, value) => answer(previous => previous.map((v, j) => i === j ? value : v))} />
       <details className="mt-4 text-[13px]"><summary className="cursor-pointer text-cyan">Implementation tasks ({(arch.tasks ?? []).length}) and acceptance criteria</summary>
         <ol className="mt-2 space-y-1 list-decimal pl-5">{(arch.tasks ?? []).map((t: any) => <li key={t.seq}><span className="text-white">{t.title}</span> <span className="text-subtle">· {t.role}</span></li>)}</ol>
         <ul className="mt-3 space-y-1 list-disc pl-5 text-muted">{(req.acceptanceCriteria ?? []).map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
       </details>
       {canWrite && (
         <div className="mt-5 flex flex-wrap items-center gap-3">
-          <Button loading={working} disabled={busy || balance < (pricing?.build ?? 3)} onClick={build}><Play className="size-4" />Approve & start building</Button>
-          <span className="text-[12px] text-muted">{pricing?.build ?? 3} AI Coins · refunded if the build fails its checks</span>
+          <Button loading={working} disabled={busy || balance < cost || !allAnswered} onClick={build}><Play className="size-4" />
+            {revised ? (sw ? "Panga upya kwa majibu haya" : "Re-plan with these answers") : (sw ? "Idhinisha na anza kujenga" : "Approve & start building")}</Button>
+          <span className="text-[12px] text-muted">{cost} AI Coins · {revised ? (sw ? "Mpango pekee, build haitaanza" : "Plan only, no build starts") : (sw ? "Build ikifeli vipimo, Coins zitarudishwa" : "Refunded if the build fails its checks")}</span>
         </div>
       )}
     </Card>
@@ -742,7 +771,7 @@ function FileEditor({ projectId, path, canWrite, onClose, onSaved }: any) {
   );
 }
 
-function PublishModal({ open, onClose, project, versions, latestTest, onDone, preset }: { preset?: { provider: HostingProvider; targetId: string }; [key: string]: any }) {
+function PublishModal({ open, onClose, project, versions, latestTest, onDone, preset, spec, files, access, sw }: { preset?: { provider: HostingProvider; targetId: string }; [key: string]: any }) {
   const { me } = useAuth();
   const route = open ? `/projects/${project.id}/deployments` : null;
   const { data: caps } = useApi<any>(open ? "/capabilities" : null);
@@ -751,6 +780,12 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
   const [provider, setProvider] = useState("kikoa");
   const [env, setEnv] = useState("production");
   const [targetId, setTargetId] = useState("");
+  const [reviewPreview, setReviewPreview] = useState("");
+  const [reviewCases, setReviewCases] = useState<CaseId[]>([]);
+  const needsReview = requiresReleaseReview(project.techProfile, spec, (files ?? []).map((f:{path:string})=>f.path));
+  const eligiblePreviews = (deploys ?? []).filter(d => d.environment === "preview" && d.status === "live" && d.url && d.verifiedAt
+    && d.versionId === versions[0]?.id && d.provider === provider && hasCheckedPreview(d.logs));
+  const checkedPreview = eligiblePreviews.find(d=>d.id===reviewPreview);
   const external = provider === "netlify" || provider === "vercel";
   const { data: targetData, error: targetError, loading: loadingTargets } = useApi<{ resources: {id: string; name: string}[] }>(open && external
     ? `/projects/${project.id}/connectors/${provider}/resources` : null);
@@ -763,18 +798,23 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
   const production = env === "production";
   const latestLive = deploys?.find(d => d.environment === "production" && d.status === "live" && d.url);
   const isVite = project.techProfile === "vite-react";
-  const isSupabase = project.techProfile === "static-supabase";
   const eligibleDomain = me?.features?.includes("custom_domains") ?? false;
   const selected = destinations.find((p: any) => p.id === provider);
-  const blocked = !validTarget || !selected?.available || (isVite && provider === "kikoa")
-    || (isSupabase && production && !databases?.some(d => d.projectId === project.id && d.environment === "production" && d.status === "active"));
+  const unsupportedVercelProduction = production && provider === "vercel";
+  const missingNetlifyProductionTarget = production && provider === "netlify" && !targetId;
+  const missingProdDb = needsReview && production && !databases?.some(d => d.projectId === project.id && d.environment === "production" && d.status === "active");
+  const blocked = !validTarget || !selected?.available || (isVite && provider === "kikoa") || missingProdDb
+    || unsupportedVercelProduction || missingNetlifyProductionTarget
+    || (needsReview && production && (!checkedPreview || reviewCases.length !== REVIEW_CASES.length || access !== "admin"));
   useEffect(() => {
     if (!open) return;
     setFailure("");
     setProvider(preset?.provider ?? (isVite ? "" : "kikoa"));
     setTargetId(preset?.targetId ?? "");
-    setEnv(preset ? "preview" : "production");
-  }, [open, project.id, isVite, preset]);
+    setEnv(preset || needsReview ? "preview" : "production");
+    setReviewPreview("");
+    setReviewCases([]);
+  }, [open, project.id, isVite, preset, needsReview]);
   return (
     <Modal open={open} onClose={onClose} title="Publish project">
       <div className="space-y-4">
@@ -790,11 +830,13 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
             ? <p className="text-[13px] text-muted mt-1">Buy a domain from a registrar, then <Link className="text-cyan" to={`/app/domains?project=${encodeURIComponent(project.id)}`}>connect it to this project</Link>. KIKOA does not charge for or register the domain.</p>
             : <p className="text-[13px] text-muted mt-1">Custom domains require an eligible plan. <Link className="text-cyan" to="/pricing">View Pricing</Link>.</p>}
         </div>
-        {isSupabase && production && blocked && <Notice tone="warn">This app needs a verified production database. <Link to="/app/databases" className="text-cyan">Open Databases</Link>. Development credentials are never used for public releases.</Notice>}
+        {unsupportedVercelProduction && <Notice tone="warn">{sw ? `Vercel bado inaruhusu Preview pekee hapa. Tumia Netlify iliyothibitishwa${isVite ? "" : " au KIKOA Hosting"} kwa production.` : `Vercel Preview is available here, but production promotion is not verified. Use a verified Netlify target${isVite ? "" : " or KIKOA Hosting"} for production.` }</Notice>}
+        {missingNetlifyProductionTarget && <Notice tone="warn">{sw ? "Chagua site halisi ya Netlify uliyoidhinisha kwa production." : "Choose the exact existing Netlify production site."}</Notice>}
+        {missingProdDb && <Notice tone="warn">This app needs a verified production database. <Link to="/app/databases" className="text-cyan">Open Databases</Link>. Development credentials are never used for public releases.</Notice>}
         {latestTest?.status === "failed" && <Notice tone="warn">Latest checks failed ({latestTest.summary}). Resolve the issues before publishing.</Notice>}
         {failure && <Notice tone="bad">{failure}</Notice>}
         <label className="block"><Label>Hosting provider</Label>
-          <Select value={provider} onChange={(e) => { setProvider(e.target.value); setTargetId(""); }}>
+          <Select value={provider} onChange={(e) => { setProvider(e.target.value); setTargetId(""); setReviewPreview(""); setReviewCases([]); }}>
             <option value="" disabled>Select hosting</option>
             {destinations.map((p: any) => <option key={p.id} value={p.id} disabled={!p.available || (isVite && p.id === "kikoa")}>{p.name}{isVite && p.id === "kikoa" ? " — static projects only" : p.available ? "" : " — connect in Settings"}</option>)}
           </Select>
@@ -811,6 +853,28 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
         <label className="block"><Label>Release type</Label>
           <Select value={env} onChange={(e) => setEnv(e.target.value)}><option value="production">Production</option><option value="preview">Preview</option></Select>
         </label>
+        {needsReview && production && <div className="rounded-xl border border-line p-3 space-y-3">
+          <h3 className="text-sm font-semibold">{sw ? "Uhakiki wa backend kabla ya publish" : "Backend workflow review before publish"}</h3>
+          {access !== "admin" ? <p className="text-[13px] text-muted">{sw ? "Mmiliki au admin ndiye anayethibitisha ukaguzi huu." : "A project owner or admin must record these checks."}</p>
+            : eligiblePreviews.length === 0 ? <p className="text-[13px] text-muted">{sw ? "Tengeneza Preview ya checkpoint hii na ujaribu workflow kwanza." : "Deploy a Preview of this checkpoint and test the workflow first."}</p>
+            : <>
+              <label className="block"><Label>{sw ? "Preview iliyopimwa" : "Preview tested"}</Label>
+                <Select value={reviewPreview} onChange={e=>{setReviewPreview(e.target.value);setReviewCases([]);}}>
+                  <option value="">{sw ? "Chagua preview" : "Choose preview"}</option>
+                  {eligiblePreviews.map(d=><option key={d.id} value={d.id}>{d.provider} · {fmtDate(d.verifiedAt)}</option>)}
+                </Select>
+              </label>
+              {checkedPreview && <>
+                <a href={checkedPreview.url} target="_blank" rel="noopener noreferrer" className="text-cyan text-sm underline">{sw ? "Fungua preview kupima ↗" : "Open preview to test ↗"}</a>
+                <p className="text-[13px] text-muted">{sw ? "Thibitisha vipimo ulivyofanya mwenyewe. Hivi si vipimo vya browser vilivyoendeshwa na AI." : "Confirm only the checks you actually ran. KIKOA has not run these browser checks for you."}</p>
+                {REVIEW_CASES.map(item=><label key={item.id} className="flex items-start gap-2 text-[13px]">
+                  <input type="checkbox" className="mt-0.5" checked={reviewCases.includes(item.id)}
+                    onChange={e=>setReviewCases(prev=>e.target.checked ? [...new Set([...prev,item.id])] : prev.filter(id=>id!==item.id))}/>
+                  <span>{sw ? item.sw : item.label}</span>
+                </label>)}
+              </>}
+            </>}
+        </div>}
         <p className="text-[13px] text-muted">Checkpoint #{versions[0]?.number ?? "—"}. {production ? "After checks, approve the public release from the Logs tab." : "A preview link won’t switch your public website."}</p>
         <Button className="w-full" loading={busy} disabled={blocked || !versions[0]?.id} onClick={async () => {
           if (lock.current || blocked || !versions[0]?.id) return;
@@ -818,7 +882,8 @@ function PublishModal({ open, onClose, project, versions, latestTest, onDone, pr
           setFailure("");
           setBusy(true);
           try {
-            await api.post(`/projects/${project.id}/deployments`, { provider, environment: env, versionId: versions[0].id, ...(external && targetId ? { targetId } : {}) });
+            await api.post(`/projects/${project.id}/deployments`, { provider, environment: env, versionId: versions[0].id, ...(external && targetId ? { targetId } : {}),
+              ...(needsReview && production ? { review:{ previewId:reviewPreview, cases:reviewCases } } : {}) });
             toast("ok", production ? "Checks running. Approve the release in Logs." : "Preview deployment started.");
             onDone();
           } catch (e) { setFailure(e instanceof Error ? e.message : "Could not publish this project."); }

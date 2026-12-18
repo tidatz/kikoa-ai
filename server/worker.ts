@@ -1,5 +1,8 @@
+import { VERCEL_PRODUCTION_BLOCK } from "./infra/external-release.ts";
+import { backendReasons } from "../src/lib/backend-permission.ts";
 import { connectorCredential, confirmProviderResource, deploymentApprovalPayload } from "./infra/project-connectors.ts";
 import { productionApprovalMatches, readZuriBinding, zuriBindingLog } from "./infra/zuri-publishing.ts";
+import { withBrowserRuntime } from "./infra/browser-router.ts";
 import { browserDbModule } from "./infra/browser-db-config.ts";
 import { publicProjectFiles } from "./infra/public-project-files.ts";
 import { configuredPublishBase, publishedHostForSlug, verifyPublishedSite } from "./infra/hosted-domains.ts";
@@ -18,12 +21,15 @@ import { templateExportFiles } from "./engine/template-export.ts";
 import { applyOps, filesMap } from "./engine/files.ts";
 import { RESERVED_CONFIG, profileById } from "./engine/registry.ts";
 import { sandbox } from "./infra/sandbox.ts";
-import { deployToNetlify, deployToVercel, verifyUrl, type Artifact } from "./infra/deploy.ts";
-import { supabase } from "./infra/supabase.ts";
+import { deployToNetlify, deployToVercel, releaseNetlify, verifyUrl, type Artifact } from "./infra/deploy.ts";
+import { supabase, managementToken, projectRequest } from "./infra/supabase.ts";
+import { inspectDevelopmentTarget } from "./infra/guided-database.ts";
 import { decryptSecret, encryptSecret, sha256 } from "./crypto.ts";
 import { getSetting } from "./settings.ts";
 import { entitlements } from "./billing/entitlements.ts";
 import { audit } from "./audit.ts";
+import { readManualReview, previewMarker, productionMarker, productionFingerprint, reviewForPreview, ReleaseReadinessError } from "./infra/application-release.ts";
+import { getReleasePreview, releaseCandidate, releaseDatabase } from "./infra/application-release-service.ts";
 
 export async function runJob(jobId: string) {
   const job = await claimJob(jobId);
@@ -60,6 +66,10 @@ async function advanceEntryBuild(job: JobRow, specId: string) {
   const questions = (spec?.requirements as {clarifications?:unknown[]} | undefined)?.clarifications;
   if (questions?.length) {
     await addEvent(job.id, "review", "Review open questions before starting the build.");
+    return;
+  }
+  if (backendReasons(spec as Parameters<typeof backendReasons>[0]).length) {
+    await addEvent(job.id, "review", "Review the backend connection request in the workspace before starting the first build.");
     return;
   }
   const pricing = await getSetting("ai.pricing");
@@ -103,7 +113,7 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     if (pkg.scripts?.lint) steps.push({ cmd: "npm", args: ["run", "lint"] });
     if (pkg.scripts?.test) steps.push({ cmd: "npm", args: ["test"] });
     steps.push({ cmd: "npm", args: ["run", "build"] });
-    const source = { ...templateExportFiles(files), [RESERVED_CONFIG]: configModule };
+    const source = withBrowserRuntime(templateExportFiles(files), configModule);
     const { results, artifact } = await sandbox().collect({ files: source, build: steps, outDir: "dist", timeoutMs: 10 * 60_000 });
     await asSystem((tx) => tx.insert(buildRuns).values({ projectId: project.id, jobId: job.id, kind: "production_build", command: steps.map((s) => `${s.cmd} ${s.args.join(" ")}`).join(" && "),
       status: artifact ? "passed" : "failed", exitCode: results.at(-1)?.exitCode ?? null, logs: results.map((r) => `${r.stdout}\n${r.stderr}`).join("\n---\n"), durationMs: results.reduce((s, r) => s + r.durationMs, 0) }));
@@ -111,8 +121,7 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
     return publicProjectFiles(Object.fromEntries(Object.entries(artifact).map(([p, b64]) => [p, Buffer.from(b64, "base64")])));
   }
   const out: Artifact = {};
-  for (const [p, c] of Object.entries(publicProjectFiles(files))) out[p] = Buffer.from(c);
-  out[RESERVED_CONFIG] = Buffer.from(configModule);
+  for (const [p, c] of Object.entries(publicProjectFiles(withBrowserRuntime(files, configModule)))) out[p] = Buffer.from(c);
   return out;
 }
 
@@ -121,6 +130,12 @@ async function buildArtifact(job: JobRow, project: any, files: Record<string, st
 async function deployLog(id: string, line: string) {
   const [d] = await asSystem((tx) => tx.select().from(deployments).where(eq(deployments.id, id)));
   await asSystem((tx) => tx.update(deployments).set({ logs: [...(d.logs as string[]), `${new Date().toISOString()} ${line}`] }).where(eq(deployments.id, id)));
+}
+
+async function deployLogPreviewReceipt(id: string, marker: string) {
+  // Machine-readable receipts have no timestamp prefix; only workers write them.
+  const [row] = await asSystem(tx => tx.select({ logs:deployments.logs }).from(deployments).where(eq(deployments.id,id)));
+  await asSystem(tx => tx.update(deployments).set({ logs:[...(row.logs as string[]),marker] }).where(eq(deployments.id,id)));
 }
 
 async function runDeploy(job: JobRow) {
@@ -140,20 +155,54 @@ async function runDeploy(job: JobRow) {
     return { ok: false, error: msg };
   };
 
-  const checkedDatabase = await checkedProjectDatabase(project.id, files, production ? "production" : "development", {
-    expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking", freshRuntimeCheck: true,
-  });
-  if (production && project.techProfile === "static-supabase" && !checkedDatabase.required && !checkedDatabase.config) {
-    return fail("Connect and verify a production database in Studio → Databases. The development database cannot be published.");
+  if (production && dep.provider === "vercel") return fail(VERCEL_PRODUCTION_BLOCK);
+  if (production && dep.provider === "netlify" && !dep.providerSiteId)
+    return fail("Choose an existing Netlify production site explicitly before requesting approval.");
+
+  const authorizeRelease = async (admin: boolean) => asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, admin ? "admin" : "write"));
+  const validateRelease = async (expectedProduction?: string | null) => {
+    const { project: current } = await authorizeRelease(false);
+    const candidate = await asSystem(tx => releaseCandidate(tx, current, version, production));
+    const environment = production ? "production" : "development";
+    const observed = await checkedProjectDatabase(current.id, files, environment, {
+      expectedBinding: readZuriBinding(dep.logs), requireBinding: production && dep.status !== "checking", freshRuntimeCheck: true,
+    });
+    if (production && observed.error) throw new ReleaseReadinessError(observed.error);
+    if (!candidate.required) {
+      if (production && readManualReview(dep.logs)) throw new ReleaseReadinessError("Backend requirements changed. Create a fresh preview and deployment.");
+      return { candidate, observed, database:null, config:observed.config };
+    }
+    const database = await releaseDatabase(current.id, files, environment, observed);
+    if (production) {
+      await authorizeRelease(true);
+      const review = readManualReview(dep.logs);
+      if (!review || review.actorId !== job.userId)
+        throw new ReleaseReadinessError("Record the manual workflow checks on a matching backend preview before production.");
+      const development = await releaseDatabase(current.id, files, "development");
+      const preview = await asUser(job.userId, tx => getReleasePreview(tx,current.id,review.previewId));
+      const matched = reviewForPreview(preview, {actorId:job.userId,projectId:current.id,versionId:version.id,
+        content:candidate.fingerprint,provider:dep.provider}, review.cases, development.fingerprint);
+      if (matched.content !== review.content || matched.development !== review.development)
+        throw new ReleaseReadinessError("The plan or preview database has changed since review.");
+      if (expectedProduction !== undefined && expectedProduction !== database.fingerprint)
+        throw new ReleaseReadinessError("The production database or migration history changed after checks. Start a new deployment.");
+    }
+    return { candidate, observed, database, config:database.config };
+  };
+  let release: Awaited<ReturnType<typeof validateRelease>>;
+  try {
+    release = await validateRelease(production && dep.status !== "checking" ? productionFingerprint(dep.logs) : undefined);
+  } catch (e) {
+    if (e instanceof ReleaseReadinessError) return fail(e.message);
+    throw e;
   }
-  if (production && checkedDatabase.error) return fail(checkedDatabase.error);
-  // Capture once; external artifacts use the same credentials whose database and migration identity passed checks.
-  const configModule = browserDbModule(checkedDatabase.config);
+  const configModule = browserDbModule(release.config);
   if (dep.status === "checking") {
     await setStage(job.id, "validate", 10, "Validating project files and running checks");
     await deployLog(dep.id, `Validating checkpoint #${version.number} (${version.fileCount} files)`);
     {
-      const checks = deploymentChecks(files, project.techProfile ?? "static-web");
+      const checks = deploymentChecks(files, project.techProfile ?? "static-web", release.candidate.spec?.requirements as Parameters<typeof deploymentChecks>[2],
+        release.candidate.spec?.status === "approved" ? (release.candidate.spec.architecture as {workflow?:unknown} | null)?.workflow : undefined);
       const s = summarize(checks);
       await asSystem((tx) => tx.insert(testRuns).values({ projectId: project.id, jobId: job.id, versionId: version.id, status: s.status, checks, summary: `Pre-deploy: ${s.summary}` }));
       await deployLog(dep.id, `Checks: ${s.summary}`);
@@ -162,9 +211,12 @@ async function runDeploy(job: JobRow) {
     if (production) {
       const [current] = await asSystem(tx => tx.select({ logs: deployments.logs }).from(deployments).where(eq(deployments.id, dep.id)));
       await asSystem((tx) => tx.update(deployments).set({ status: "awaiting_approval",
-        logs: checkedDatabase.binding ? [...(current.logs as string[]), zuriBindingLog(checkedDatabase.binding)] : current.logs,
+        logs: [...(current.logs as string[]), ...(release.observed.binding ? [zuriBindingLog(release.observed.binding)] : []),
+          ...(release.database ? [productionMarker(release.database.fingerprint)] : [])],
       }).where(eq(deployments.id, dep.id)));
-      await deployLog(dep.id, "Waiting for production approval. Browser workflows have not been automatically verified.");
+      await deployLog(dep.id, release.candidate.required
+        ? "Production checks passed. Project admin recorded manual workflow checks on the matching preview. Waiting for production approval."
+        : "Waiting for production approval. Browser workflows have not been automatically verified.");
       return { awaitingApproval: true };
     }
   } else if (dep.status === "awaiting_approval" || dep.status === "approved") {
@@ -181,15 +233,11 @@ async function runDeploy(job: JobRow) {
 
   await asSystem((tx) => tx.update(deployments).set({ status: "deploying" }).where(eq(deployments.id, dep.id)));
   await setStage(job.id, "deploy", 50, `Deploying to ${dep.provider}`);
-  let url: string; let siteId: string | undefined; let deployId: string | undefined;
+  let url: string; let siteId: string | undefined; let deployId: string | undefined; let exactProductionVerified = false;
   const recheckPublication = async () => {
-    await asUser(job.userId, tx => projectFor(tx, job.userId, dep.projectId, "write"));
-    if (production && checkedDatabase.required) {
-      const current = await checkedProjectDatabase(project.id, files, "production", {
-        expectedBinding: checkedDatabase.binding, requireBinding: true, freshRuntimeCheck: true,
-      });
-      if (current.error) throw new Error(current.error);
-    }
+    const recheck = await validateRelease(production ? release.database?.fingerprint : undefined);
+    if (recheck.candidate.fingerprint !== release.candidate.fingerprint || recheck.database?.fingerprint !== release.database?.fingerprint)
+      throw new ReleaseReadinessError("The project plan or database changed during deployment. Create a new deployment.");
   };
   try {
     if (dep.provider === "kikoa") {
@@ -204,8 +252,16 @@ async function runDeploy(job: JobRow) {
         ? await confirmProviderResource(await connectorCredential(dep.userId, dep.provider), dep.provider, dep.providerSiteId) : null;
       await recheckPublication();
       const r = dep.provider === "netlify"
-        ? await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production })
+        ? production
+          ? await releaseNetlify(dep.userId,{siteId:target!.id,siteName:target!.name,artifact,marker:dep.id,
+              reauthorize:recheckPublication,
+              recordStage:stage => asSystem(tx => tx.update(deployments).set({
+                url:stage.url,providerSiteId:stage.siteId,providerDeployId:stage.id,
+              }).where(eq(deployments.id,dep.id))),
+            })
+          : await deployToNetlify(dep.userId, { siteId: target?.id ?? settings.netlifySiteId, siteName: `kikoa-${project.slug}`, artifact, production:false })
         : await deployToVercel(dep.userId, { projectName: target?.name ?? `kikoa-${project.slug}`.slice(0, 90), projectId: target?.id, artifact, production });
+      exactProductionVerified = production && dep.provider === "netlify";
       for (const l of r.logs) await deployLog(dep.id, l);
       url = r.url; siteId = r.providerSiteId; deployId = r.providerDeployId;
       if (dep.provider === "netlify" && !target && siteId && settings.netlifySiteId !== siteId) {
@@ -219,11 +275,17 @@ async function runDeploy(job: JobRow) {
   // Verify this exact unpublished revision, not a cached public URL or the previous live revision.
   // Leave the previous production deployment live if the new revision fails.
   const candidateUrl = dep.provider === "kikoa" ? `${origin}/s/d-${dep.id}/` : url;
-  const v = await verifyUrl(candidateUrl);
-  await deployLog(dep.id, `URL reachability: HTTP ${v.status}. This does not verify application workflows.`);
+  const v = exactProductionVerified ? { ok:true, status:200 } : await verifyUrl(candidateUrl);
+  await deployLog(dep.id, exactProductionVerified ? "Verified the promoted artifact. This does not verify application workflows."
+    : `URL reachability: HTTP ${v.status}. This does not verify application workflows.`);
   if (!v.ok) {
     if (dep.provider === "kikoa") await asSystem((tx) => tx.update(deployments).set({ status: "failed" }).where(eq(deployments.id, dep.id)));
     return fail(`Deployed URL did not respond successfully (HTTP ${v.status}).`);
+  }
+  if (!production && release.database) {
+    try { await recheckPublication(); }
+    catch (e) { return fail((e as Error).message); }
+    await deployLogPreviewReceipt(dep.id, previewMarker(release.candidate.fingerprint, release.database.fingerprint));
   }
   await markLive(dep, production);
   if (dep.provider === "kikoa" && production) {
@@ -325,6 +387,20 @@ async function runDbProvision(job: JobRow) {
 /** Fetches keys and runs a live query. Only then is the database marked active. */
 export async function verifyDatabase(userId: string, databaseId: string) {
   const [db] = await asSystem((tx) => tx.select().from(databases).where(eq(databases.id, databaseId)));
+  if (db.environment==="development") {
+    const credential=await managementToken(userId,db.externalRef!,db);
+    if (credential.scoped) {
+      const verified=await inspectDevelopmentTarget(db.externalRef!,{
+        confirmTarget:ref=>confirmProviderResource({secret:{token:credential.token},config:{}},"supabase",ref),
+        readKeys:ref=>projectRequest(ref,"keys",credential.token),
+        probe:ref=>projectRequest(ref,"query",credential.token,{query:"select 1 as ok",read_only:true}),
+      });
+      await asSystem(tx=>tx.update(databases).set({...verified,status:"active",lastError:null,updatedAt:new Date()})
+        .where(and(eq(databases.id,db.id),eq(databases.externalRef,db.externalRef!))));
+      await writeConfigFile(db.projectId);
+      return {verified:true};
+    }
+  }
   const keys: any[] = await supabase.apiKeys(userId, db.externalRef!);
   const anon = keys.find((k) => k.name === "anon")?.api_key;
   const service = keys.find((k) => k.name === "service_role")?.api_key;
@@ -378,7 +454,7 @@ async function runDbMigrate(job: JobRow) {
     },
     pending: (migration) => save(migration, "pending"),
     stage: (migration) => setStage(job.id, "migrate", 50, `Applying ${migration.name}`),
-    execute: (migration, payload) => supabase.query(job.userId, payload.databaseRef, migration.sql),
+    execute: (migration, payload) => supabase.query(job.userId,payload.databaseRef,migration.sql,{projectId:payload.projectId,environment:payload.environment}),
     applied: (migration) => save(migration, "applied"),
     failed: (migration, error) => save(migration, "failed", error.message),
   });

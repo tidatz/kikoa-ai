@@ -1,9 +1,12 @@
+export const ZURI_NIGHTLY_TSH = { garden: 190_000, ocean: 285_000 } as const;
+
 /** The generated module is also imported directly by the client regression suite. */
 export const ZURI_BOOKING_CLIENT = String.raw`import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./kikoa.config.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
 const DAY = 86400000;
+const ROOM_RATES = ${JSON.stringify(ZURI_NIGHTLY_TSH)};
 
 export function normalizedBooking(values) {
   return {
@@ -25,6 +28,22 @@ function dateNumber(value) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
   const date = new Date(value + "T00:00:00Z");
   return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value ? +date : NaN;
+}
+
+export function stayEstimate({ p_arrival, p_departure, p_room }, today) {
+  const arrival = dateNumber(p_arrival), departure = dateNumber(p_departure);
+  const start = dateNumber(today), nights = (departure - arrival) / DAY;
+  if (!Number.isInteger(nights) || nights < 1 || nights > 30 || !Number.isFinite(start) || arrival < start || arrival > start + 365 * DAY || !Object.hasOwn(ROOM_RATES, p_room)) return null;
+  return { nights, total: nights * ROOM_RATES[p_room] };
+}
+
+function paintEstimate(form, output) {
+  if (!output) return;
+  const selected = ["arrival", "departure", "room"].map(field => form.elements.namedItem(field)?.value || "");
+  const value = stayEstimate({ p_arrival: selected[0], p_departure: selected[1], p_room: selected[2] }, tanzaniaToday());
+  const text = value ? "Estimated room total: TSh " + value.total.toLocaleString("en-TZ") + " for " +
+    value.nights + (value.nights === 1 ? " night." : " nights.") : "";
+  if (output.textContent !== text) output.textContent = text;
 }
 
 export function bookingError(booking, today, replay = false) {
@@ -74,6 +93,11 @@ export function mountBookingForm(doc, config, environment = globalThis) {
   if (!form) return;
   const fields = doc.querySelector("#booking-fields"), button = form.querySelector('button[type="submit"]');
   const status = doc.querySelector("#booking-status"), another = doc.querySelector("#new-booking");
+  const estimate = doc.querySelector("#stay-estimate");
+  const refreshEstimate = () => paintEstimate(form, estimate);
+  form.addEventListener("input", refreshEstimate);
+  form.addEventListener("change", refreshEstimate);
+  refreshEstimate();
   let sending = false, completed = false;
   const connected = !!config.url && !!config.key;
   const supported = !!environment.crypto?.subtle && typeof environment.crypto.getRandomValues === "function";
@@ -98,6 +122,7 @@ export function mountBookingForm(doc, config, environment = globalThis) {
     }
     completed = false;
     form.reset();
+    refreshEstimate();
     fields.disabled = false;
     button.disabled = false;
     another.hidden = true;
