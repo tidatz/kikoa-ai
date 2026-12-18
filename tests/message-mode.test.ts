@@ -61,3 +61,26 @@ test("capability questions, visual work and explicit read-only never upgrade a p
   assert.equal(workspaceAction("Jenga landing page, bila database","auto","static-web"),"edit");
   assert.deepEqual(systemIntent("Build a visual mockup of a booking system"),{records:false,accounts:false});
 });
+
+test("natural business outcomes plan durable data and reception login without database jargon",()=>{
+  for (const content of [
+    "Zuri ihifadhi booking na mapokezi yaingie kuyaona.",
+    "Zuri ihifadhi bookings na wafanyakazi waingie kuziona.",
+    "Tengeneza mfumo wa hoteli unaohifadhi maombi ya nafasi, na mapokezi yaingie kuyaona.",
+  ]) {
+    assert.deepEqual(systemIntent(content),{records:true,accounts:true});
+    assert.equal(workspaceAction(content,"auto","static-web"),"system-plan");
+    assert.equal(workspaceAction(content,"ask","static-web"),"ask");
+    assert.equal(workspaceAction(content,"plan","static-web"),"plan");
+  }
+  for (const content of [
+    "Elezea jinsi Zuri ihifadhi booking na mapokezi yaingie kuyaona.",
+    "Zuri ihifadhi booking na mapokezi yaingie kuyaona?",
+    "Kikoa inasema kwamba Zuri ihifadhi booking.",
+    "Zuri ihifadhi booking, usibadilishe code.",
+    "Zuri ihifadhi booking kwenye fomu ya mfano.",
+    "Zuri ihifadhi booking kwenye muonekano tu.",
+  ]) assert.equal(workspaceAction(content,"auto","static-web"),"ask",content);
+  assert.equal(workspaceAction("Pamba fomu ya booking kwa ajili ya mapokezi.","auto","static-web"),"ask");
+  assert.equal(workspaceAction("Boresha rangi za fomu ya booking kwa ajili ya mapokezi.","auto","static-web"),"edit");
+});

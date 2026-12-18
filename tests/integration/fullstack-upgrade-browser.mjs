@@ -52,7 +52,7 @@ test("mobile and desktop send a full-stack plan from the existing Zuri workspace
       });
       await page.goto(origin+"/app/projects/"+id);
       const input=page.getByRole("textbox",{name:"Message Kikoa"});
-      const content="Unganisha database ya Zuri Stays ihifadhi bookings, usichapishe.";
+      const content=width===390 ? "Zuri ihifadhi booking na mapokezi yaingie kuyaona." : "Tengeneza mfumo wa hoteli unaohifadhi maombi ya nafasi, na mapokezi yaingie kuyaona.";
       await input.fill(content);
       await page.getByText(/Full-stack · Andaa mpango wa mfumo/).waitFor();
       await page.getByText("2 AI Coins kwa mpango tu").waitFor();

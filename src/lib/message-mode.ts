@@ -1,4 +1,4 @@
-import { systemIntent } from "./system-intent.ts";
+import { systemIntent, systemOutcomeDirective } from "./system-intent.ts";
 
 export const modes = ["auto", "ask", "plan", "edit"] as const;
 export type Mode = typeof modes[number];
@@ -23,7 +23,7 @@ export function resolveMode(input: string, mode: Mode = "auto") {
     const intent = systemIntent(input);
     if (!requestsEdit || (!intent.records && !intent.accounts)) return "ask";
   }
-  return requestsEdit ? "edit" : "ask";
+  return requestsEdit || systemOutcomeDirective(input) ? "edit" : "ask";
 }
 
 // A structural change is planned before any generated file is edited.
