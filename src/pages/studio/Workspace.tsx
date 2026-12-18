@@ -1,5 +1,5 @@
 import "./Modes.css";
-import { modes, resolveMode, type Mode } from "../../lib/message-mode";
+import { modes, workspaceAction, type Mode } from "../../lib/message-mode";
 import { ConnectorsModal, type HostingProvider } from "./ProjectConnectors";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
@@ -335,8 +335,9 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const transcript = useRef<HTMLDivElement>(null);
   const stickBottom = useRef(true);
   const [mode,setMode] = useState<Mode>("auto");
-  const action = resolveMode(text, mode);
-  const sw = /\b(je|nini|hii|jinsi|naomba|nataka|kwa|unaweza|usibadilishe|badilisha|ongeza|rekebisha|nipe|eleza|nieleze|tengeneza|weka|panga|andaa)\b/i.test(text);
+  const action = workspaceAction(text, mode, project.techProfile);
+  const messageCost = action === "system-plan" ? (pricing?.plan ?? 1) : (pricing?.modify ?? 1);
+  const sw = swUI || /\b(je|nini|hii|jinsi|naomba|nataka|kwa|unaweza|usibadilishe|badilisha|ongeza|rekebisha|nipe|eleza|nieleze|tengeneza|weka|panga|andaa)\b/i.test(text);
   const titleId = "workspace-chat-message";
   useEffect(() => {
     if (stickBottom.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
@@ -365,8 +366,8 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
   const send = async (e: FormEvent) => {
     e.preventDefault();
     const content = text.trim();
-    if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < (pricing?.modify ?? 1)) return;
-    const payload = { content, mode, references: attachments.map(({ key }) => ({ key })) };
+    if (submitLock.current || uploadLock.current || busy || uploading || !canWrite || content.length < 3 || content.length > BUILDER_PROMPT_LIMIT || balance < messageCost) return;
+    const payload = { content, mode, expectedAction:action, maxCoins:messageCost, references: attachments.map(({ key }) => ({ key })) };
     const body = JSON.stringify(payload);
     if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
     submitLock.current = true;
@@ -428,9 +429,10 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
             {modes.map(m=><button key={m} type="button" aria-pressed={mode===m} disabled={busy||sending} onClick={()=>setMode(m)}>{m}</button>)}
           </div>
           <p className="kmode-action" role="status">{!text.trim() && mode==="auto" ? "Auto chooses Ask, Plan or Edit as you type." :
+            action==="system-plan" ? (sw ? "Full-stack · Andaa mpango wa mfumo; hakuna faili zitabadilika bado." : "Full-stack · Prepare an upgrade plan; no files change yet.") :
             action==="edit" ? (sw ? "Edit · Itabadilisha mafaili" : "Edit · Changes project files") :
             action==="plan" ? (sw ? "Plan · Mpango pekee" : "Plan · Proposal only") :
-            (sw ? "Ask · Jibu bila kubadili mafaili" : "Ask · Read only")}</p>
+            (sw ? "Ask · Jibu bila kubadili mafaili" : "Ask · Read-only for this message")}</p>
           {attachments.length > 0 && <ul className="workspace-attachments" aria-label="Attached references">
             {attachments.map(ref=><li key={ref.key}><span className="truncate">{ref.name}</span><button type="button" title={`Remove ${ref.name}`} aria-label={`Remove ${ref.name}`} disabled={sending || uploading} onClick={()=>setAttachments(current=>current.filter(r=>r.key!==ref.key))}><X aria-hidden="true" size={15} /></button></li>)}
           </ul>}
@@ -443,14 +445,14 @@ function CenterPanel({ data, messages, job, pricing, canWrite, busy, balance, on
               <AttachmentPicker className="workspace-attach-button" onSelect={upload}
                 disabled={busy || sending || uploading || attachments.length >= BUILDER_REFERENCE_LIMIT} />
               <p className="workspace-compose-meta" id="workspace-compose-meta">
-                <span>{pricing?.modify ?? 1} AI Coin per message</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
+                <span>{messageCost} AI {messageCost===1 ? "Coin" : "Coins"}{action==="system-plan" ? (sw ? " kwa mpango tu" : " for the plan only") : ""}</span><span aria-hidden="true"> · </span><span>{text.length.toLocaleString()}/{BUILDER_PROMPT_LIMIT.toLocaleString()} characters</span>
               </p>
-              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < (pricing?.modify ?? 1)} aria-label={`Send ${action} request`}>
+              <button type="submit" className="workspace-send-button" disabled={busy || uploading || sending || text.trim().length < 3 || balance < messageCost} aria-label={`Send ${action} request`}>
                 {sending ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <Send size={19} aria-hidden="true" />}
               </button>
             </div>
           </div>
-          {balance < (pricing?.modify ?? 1) && <p className="workspace-compose-hint">Not enough AI Coins. <Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
+          {balance < messageCost && <p className="workspace-compose-hint">Not enough AI Coins. <Link to={COIN_TOP_UP_PATH}>Buy AI Coins</Link></p>}
           {uploading && <p className="workspace-compose-hint" role="status">Uploading your references…</p>}
         </form>
       )}
@@ -514,7 +516,7 @@ function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast, sw
       <div className="grid sm:grid-cols-2 gap-4 mt-4 text-[13px]">
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Pages</p><ul className="space-y-0.5">{(req.pages ?? []).map((p: any) => <li key={p.path}>{p.name} <span className="text-subtle font-mono">{p.path}</span></li>)}</ul></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Key features</p><ul className="space-y-0.5">{(req.features ?? []).map((f: any) => <li key={f.name}>{f.name} <span className="text-subtle">· {f.priority}</span></li>)}</ul></div>
-        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
+        <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{arch.techProfile === "static-supabase" ? (sw ? "Mfumo kamili + Supabase PostgreSQL" : "Full-stack web app + Supabase PostgreSQL") : data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
       </div>
       <PlanDecisions questions={questions} answers={answers} sw={sw}

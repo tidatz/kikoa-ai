@@ -48,7 +48,7 @@ test("plan, approved build, advice, truncated edit, recovery and stale edits wit
  if (route==="debug") {repairs++;assert.ok(prompt.includes(lastInstruction));assert.match(prompt,/Approved workflow has backend wiring/);}
  return {text:{
    requirements:JSON.stringify({summary:"Booking",auth:{required:true},data:{persistenceRequired:true},acceptanceCriteria:["Guest submits a request and gets a reference.","Staff signs in and reviews a persisted request."],pages:[{name:"Booking",path:"index.html"}],database:{required:true}}),
-   architecture:JSON.stringify({techProfile:"static-supabase",tasks:[{title:"Booking",files:Object.keys(files)}]}),
+   architecture:JSON.stringify({techProfile:"static-supabase",database:{required:true,tables:[{name:"bookings"}]},tasks:[{title:"Booking",files:Object.keys(files)}]}),
    codegen:Object.entries(mockFiles).map(block).join("\n"),
    debug:block(["booking.js",files["booking.js"]]),
    review:"Jibu"

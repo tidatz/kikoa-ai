@@ -66,8 +66,11 @@ function validated<T>(raw: string, schema: z.ZodType<T>): T {
   return parsed.data;
 }
 export const readRequirements = (raw: string) => validated(raw, requirementsOutput);
-export const readArchitecture = (raw: string, maxTasks: number) => {
+export const readArchitecture = (raw: string, maxTasks: number, needsSystem = false) => {
   const plan = validated(raw, architectureOutput);
+  if (needsSystem && (plan.techProfile !== "static-supabase" || !plan.database?.required ||
+      !plan.database.tables?.length || !plan.tasks.some(t=>t.files.some(p=>p.endsWith(".sql")))))
+    throw new InvalidPlannerOutput("explicit backend needs static-supabase, named database tables and implementation tasks that create SQL migrations; do not substitute static-web");
   return { ...plan, tasks: schedule(plan.tasks, maxTasks) };
 };
 

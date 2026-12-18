@@ -1,4 +1,4 @@
-import { modes, resolveMode } from "../../src/lib/message-mode.ts";
+import { modes, workspaceAction } from "../../src/lib/message-mode.ts";
 import { socialFeatures } from "../engine/social.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { changedPlanAnswers, completePlanAnswers } from "../../src/lib/plan-answers.ts";
@@ -397,7 +397,7 @@ projectRoutes.get("/projects/:id/messages", async (c) => {
 
 projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async (c) => {
   const u = userOf(c);
-  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), mode: z.enum(modes).optional(), references: ReferenceInput }));
+  const input = await body(c, z.object({ content: z.string().trim().min(3).max(BUILDER_PROMPT_LIMIT), mode: z.enum(modes).optional(), maxCoins: z.number().int().nonnegative().optional(), expectedAction:z.enum(["ask","plan","edit","system-plan"]).optional(), references: ReferenceInput }));
   const pricing = await getSetting("ai.pricing");
   const projectId = c.req.param("id");
   const requestKey = idem(c);
@@ -411,18 +411,49 @@ projectRoutes.post("/projects/:id/messages", rateLimit("ai", 20, 60_000), async 
     return job;
   });
   if (previous) return ok(c, { jobId: previous.id }, 202);
-  const mode = resolveMode(input.content, input.mode);
+  const { project: current } = await asUser(u.id, tx => projectFor(tx, u.id, projectId, "write"));
+  const mode = workspaceAction(input.content, input.mode, current.techProfile);
+  if (input.expectedAction && input.expectedAction !== mode) throw conflict("Project action changed. Reload and review what will happen before sending.");
+  const structural = mode === "system-plan";
+  const cost = structural ? pricing.plan : pricing.modify;
+  if ((structural && input.maxCoins === undefined) || (input.maxCoins !== undefined && input.maxCoins < cost))
+    throw conflict("Review the current AI Coin cost before sending. No job started.");
   const attachments = await resolveReferences(u.id, input.references);
-  const project = await asUser(u.id, async (tx) => {
-    const { project } = await projectFor(tx, u.id, c.req.param("id"), "write");
-    const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
-    if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
-    let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, project.id)).orderBy(asc(conversations.createdAt)).limit(1);
-    if (!conv) [conv] = await tx.insert(conversations).values({ projectId: project.id }).returning();
-    await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId: project.id, role: "user", content: input.content }).onConflictDoNothing();
-    return project;
+  const specId = randomUUID();
+  const { job } = await enqueueJob({
+    userId:u.id, projectId, kind:structural ? "plan" : "modify",
+    input:structural ? { specId } : { mode, message:input.content, references:attachments.references, attachmentKeys:attachments.mediaKeys },
+    idempotencyKey:jobKey, coins:cost, reason:structural ? "Plan full-stack upgrade" : `${mode}: ${input.content.slice(0,60)}`, origin:origin(c),
+    beforeTrigger:async (_jobId,tx)=>{
+      await tx.execute(sql`select id from projects where id = ${projectId} for update`);
+      const { project } = await projectFor(tx,u.id,projectId,"write");
+      if (workspaceAction(input.content,input.mode,project.techProfile)!==mode) throw conflict("Project stack changed. Reload the workspace and review the action.");
+      const r: any = await tx.execute(sql`select count(*)::int n from project_files where project_id = ${project.id}`);
+      if (Number((r.rows ?? r)[0].n) === 0) throw bad("Build the project first; then describe changes here.");
+      if (structural || mode === "edit") {
+        const [latest] = await tx.select().from(projectSpecs).where(eq(projectSpecs.projectId,projectId)).orderBy(desc(projectSpecs.version)).limit(1).for("update");
+        if (mode === "edit" && latest?.status === "draft" && latest.brief?.systemUpgradeRequest)
+          throw conflict("Review the pending full-stack upgrade first. No files changed.");
+        if (structural) {
+          const prior = (latest?.brief ?? {}) as {idea?:string;references?:typeof attachments.references;attachmentKeys?:string[]};
+          const idea = prior.idea ? `${input.content}\n\nPrevious project brief (keep compatible requirements; the new request supersedes conflicting static-only constraints):\n${prior.idea}` : input.content;
+          if (idea.length > BUILDER_PROMPT_LIMIT) throw bad("This request and the existing brief exceed the planning limit. Use Settings to prepare a combined brief.");
+          const references = [...(prior.references ?? []), ...attachments.references];
+          const attachmentKeys = [...new Set([...(prior.attachmentKeys ?? []), ...attachments.mediaKeys])];
+          if (references.length + attachmentKeys.length > BUILDER_REFERENCE_LIMIT) throw bad("Too many combined references. Use Settings to prepare a clean plan.");
+          await tx.update(projectSpecs).set({status:"superseded"}).where(and(eq(projectSpecs.projectId,projectId),eq(projectSpecs.status,"draft")));
+          await tx.insert(projectSpecs).values({
+            id:specId,projectId,version:(latest?.version ?? 0)+1,
+            brief:{idea,systemUpgradeRequest:input.content, references,attachmentKeys,
+              imageCount:attachments.images.length,documentCount:attachments.documents.length},
+          });
+        }
+      }
+      let [conv] = await tx.select().from(conversations).where(eq(conversations.projectId, projectId)).orderBy(asc(conversations.createdAt)).limit(1);
+      if (!conv) [conv] = await tx.insert(conversations).values({ projectId }).returning();
+      await tx.insert(messages).values({ ...(digest ? { id: stableUuid(digest) } : {}), conversationId: conv.id, projectId, role:"user", content:input.content }).onConflictDoNothing();
+    },
   });
-  const { job } = await enqueueJob({ userId: u.id, projectId: project.id, kind: "modify", input: { mode, message: input.content, references: attachments.references, attachmentKeys: attachments.mediaKeys }, idempotencyKey: jobKey, coins: pricing.modify, reason: `${mode}: ${input.content.slice(0, 60)}`, origin: origin(c) });
   return ok(c, { jobId: job.id }, 202);
 });
 

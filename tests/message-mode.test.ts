@@ -34,3 +34,30 @@ const cases: [string, Mode, Mode?][] = [
 for (const [message, expected, requested] of cases) test(`routes ${requested ?? "auto"}: ${message}`, () => {
   assert.equal(resolveMode(message, requested), expected);
 });
+
+import { workspaceAction } from "../src/lib/message-mode.ts";
+import { systemIntent } from "../src/lib/system-intent.ts";
+test("routes actual operational requests to an upgrade, not advice or a file-only patch", ()=>{
+  for(const text of [
+    "Nahitaji mfumo wa booking uhifadhi wateja",
+    "Naomba unganisha database ya Zuri Stays?",
+    "Unaweza kuunganisha database ya Zuri Stays?",
+    "Unganisha database, usichapishe production",
+    "I want a booking system, not a landing page",
+    "Add login to the reception workspace",
+    "Can you connect a database to Zuri Stays?",
+    "Tengeneza full-stack app ya bookings",
+  ]) assert.equal(workspaceAction(text,"auto","static-web"),"system-plan",text);
+});
+test("capability questions, visual work and explicit read-only never upgrade a project",()=>{
+  assert.equal(workspaceAction("Elezea uwezo wa KIKOA kutengeneza full stack","auto","static-web"),"ask");
+  assert.equal(workspaceAction("Je KIKOA inaweza kuunganisha database?","auto","static-web"),"ask");
+  assert.equal(workspaceAction("Kuunganisha database, usiguse faili","auto","static-web"),"ask");
+  assert.equal(workspaceAction("Ongeza database","ask","static-web"),"ask");
+  assert.equal(workspaceAction("Ongeza database","plan","static-web"),"plan");
+  assert.equal(workspaceAction("Ongeza database","auto","static-supabase"),"edit");
+  assert.equal(workspaceAction("Change the login button color","auto","static-web"),"edit");
+  assert.equal(workspaceAction("Build a booking form with a WhatsApp link","auto","static-web"),"edit");
+  assert.equal(workspaceAction("Jenga landing page, bila database","auto","static-web"),"edit");
+  assert.deepEqual(systemIntent("Build a visual mockup of a booking system"),{records:false,accounts:false});
+});
