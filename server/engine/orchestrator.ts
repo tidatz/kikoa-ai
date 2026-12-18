@@ -108,6 +108,7 @@ export async function runPlan(job: JobRow) {
     requirements.data.persistenceRequired = true;
     if (intent.accounts) requirements.auth.required = true;
   }
+  const requiresManagedBackend = needsSystem || requirements.data.persistenceRequired || requirements.auth.required || requirements.payments?.required === true;
   await addEvent(job.id, "agent", `Requirements ready: ${requirements.pages?.length ?? 0} pages, ${requirements.features?.length ?? 0} features`);
 
   await setStage(job.id, "architecture", 45, "Solution Architect is designing the system");
@@ -120,13 +121,13 @@ export async function runPlan(job: JobRow) {
     + " For broad projects, prioritize the first usable build and mention later phases briefly in the rationale.";
   const planArchitecture = (repair?: string) => runAi({
     route: "architecture", agentRole: "solution_architect", ctx: ctx(job), cacheable: !usesReferences && !repair,
-    system: archSystem + guidance + runtimeDirective + (needsSystem ? " Plan a static-supabase profile, database.required=true with named tables, and concrete SQL migration tasks plus frontend-to-backend wiring." : "") + (repair
+    system: archSystem + guidance + runtimeDirective + (requiresManagedBackend ? " Plan a static-supabase profile, database.required=true with named tables, and concrete SQL migration tasks plus frontend-to-backend wiring." : "") + (repair
       ? "\nRepair the prior output (" + repair + "). Keep the response under 900 words, use empty arrays for optional sections only, and make each task description one short sentence."
       : ""),
     prompt: archPrompt,
   });
   const architecture = await structuredPlanStage("architecture", planArchitecture,
-    (raw) => readArchitecture(raw, limits.maxTasksPerBuild, needsSystem),
+    (raw) => readArchitecture(raw, limits.maxTasksPerBuild, requiresManagedBackend, requirements.auth.required, true),
     () => addEvent(job.id, "info", "The initial architecture was incomplete or invalid. Retrying once with a compact plan."));
   const profile = assessPlannedProfile(profiles, architecture.techProfile, requirements, architecture);
   if (profile.reason) {

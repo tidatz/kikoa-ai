@@ -519,6 +519,11 @@ function PlanCard({ data, pricing, canWrite, busy, balance, onChanged, toast, sw
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Stack</p><p>{arch.techProfile === "static-supabase" ? (sw ? "Mfumo kamili + Supabase PostgreSQL" : "Full-stack web app + Supabase PostgreSQL") : data.profile?.name}</p><p className="text-muted mt-1">{arch.rationale}</p></div>
         <div><p className="text-subtle uppercase tracking-wider text-[11px] mb-1">Data & auth</p><p>{arch.database?.required ? `${arch.database.tables?.length ?? 0} tables with RLS` : "No database"}</p><p className="text-muted">{arch.authStrategy}</p></div>
       </div>
+      {arch.workflow?.operation?.name && <div className="mt-4 text-[13px]" aria-label={sw ? "Mtiririko wa mfumo" : "System workflow"}>
+        <p className="font-medium">{arch.workflow.action}</p>
+        <p className="text-muted break-words">{arch.workflow.page} → {arch.workflow.operation.name} → {arch.workflow.table}</p>
+        <p className="text-muted mt-1">{sw ? "Jaribio linalohitajika" : "Verification still required"}: {arch.workflow.verification}</p>
+      </div>}
       <PlanDecisions questions={questions} answers={answers} sw={sw}
         disabled={!canWrite || working || busy || spec.status === "approved"}
         onAnswer={(i, value) => answer(previous => previous.map((v, j) => i === j ? value : v))} />

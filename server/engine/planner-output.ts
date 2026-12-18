@@ -32,6 +32,21 @@ const requirementsOutput = z.looseObject({
   roles: z.array(z.looseObject({ name: text, permissions: text })).optional(),
   integrations: z.array(z.looseObject({ name: text, required: z.boolean() })).optional(),
 });
+const workflowContract = z.object({
+  action: text,
+  page: filePath,
+  operation: z.object({
+    kind: z.enum(["rpc", "edge"]),
+    name: z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/),
+    source: filePath,
+    input: text,
+    success: text,
+  }),
+  table: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/),
+  access: text,
+  verification: text,
+});
+const migrationPath = /^supabase\/migrations\/\d+_[a-z0-9_-]+\.sql$/;
 const architectureOutput = z.looseObject({
   techProfile: text,
   tasks: z.array(z.looseObject({
@@ -49,6 +64,8 @@ const architectureOutput = z.looseObject({
   backend: z.looseObject({
     api: z.array(z.looseObject({ name: text, kind: z.enum(["rest", "rpc", "none"]), description: text.optional() })).optional(),
   }).optional(),
+  authStrategy: z.string().optional(),
+  workflow: workflowContract.nullish(),
   testing: textList.optional(),
 });
 
@@ -66,11 +83,27 @@ function validated<T>(raw: string, schema: z.ZodType<T>): T {
   return parsed.data;
 }
 export const readRequirements = (raw: string) => validated(raw, requirementsOutput);
-export const readArchitecture = (raw: string, maxTasks: number, needsSystem = false) => {
+export const readArchitecture = (raw: string, maxTasks: number, needsSystem = false, needsAuth = false, checkManagedProfile = false) => {
   const plan = validated(raw, architectureOutput);
-  if (needsSystem && (plan.techProfile !== "static-supabase" || !plan.database?.required ||
-      !plan.database.tables?.length || !plan.tasks.some(t=>t.files.some(p=>p.endsWith(".sql")))))
-    throw new InvalidPlannerOutput("explicit backend needs static-supabase, named database tables and implementation tasks that create SQL migrations; do not substitute static-web");
+  if (needsSystem || (checkManagedProfile && plan.techProfile === "static-supabase")) {
+    const paths = new Set(plan.tasks.flatMap(task=>task.files.map(normalizePath)));
+    if (plan.techProfile !== "static-supabase" || !plan.database?.required ||
+        !plan.database.tables?.length || ![...paths].some(p=>migrationPath.test(p)))
+      throw new InvalidPlannerOutput("explicit backend needs static-supabase, named tables and SQL migration tasks under supabase/migrations; do not substitute static-web");
+    const w = plan.workflow;
+    if (!w)
+      throw new InvalidPlannerOutput("include workflow with page, persisted table, operation (rpc or edge), implementation source, input, success, access and verification");
+    const page=normalizePath(w.page), source=normalizePath(w.operation.source);
+    const table=plan.database.tables.find(t=>t.name===w.table || t.name==="public."+w.table);
+    const validSource = w.operation.kind === "rpc"
+      ? /^[a-z][a-z0-9_]*$/.test(w.operation.name) && migrationPath.test(source)
+      : source === `supabase/functions/${w.operation.name}/index.ts`;
+    if (!paths.has(page) || !page.endsWith(".html") || !paths.has(source) || !validSource ||
+        !table?.columns?.length || !table?.policies?.length)
+      throw new InvalidPlannerOutput("workflow must reference a planned HTML page, a planned RPC migration or Edge implementation, and a named table with columns and access policies");
+    if (needsAuth && (!plan.authStrategy?.trim() || /^(none|n\/?a|not required|no auth|no login|hakuna)(\b|$)/i.test(plan.authStrategy.trim())))
+      throw new InvalidPlannerOutput("provide a Supabase Auth strategy, and state which authenticated role may read or change the records");
+  }
   return { ...plan, tasks: schedule(plan.tasks, maxTasks) };
 };
 

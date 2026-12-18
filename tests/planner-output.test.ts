@@ -91,3 +91,27 @@ test("multiple decisions keep choices, reject impossible choices, and strip fabr
     [{...clarifications[0],options:["Team leads","Guests"]}],
   ]) assert.throws(()=>readRequirements(j({...minimalRequirements,clarifications:invalid})),/clarifications/);
 });
+
+test("backend architecture binds UI, executable operation, data and permissions before generating", ()=>{
+  const sql="supabase/migrations/0001_bookings.sql";
+  const contract={
+    action:"Save booking",page:"index.html",table:"bookings",access:"Guests submit; reception can read",
+    operation:{kind:"rpc",name:"create_booking",source:sql,input:"Dates",success:"Booking reference"},
+    verification:"Reload reception and find the request.",
+  };
+  const candidate={
+    techProfile:"static-supabase",authStrategy:"Supabase Auth for reception",
+    database:{required:true,tables:[{name:"bookings",columns:["id uuid"],policies:["staff read only"]}]},
+    workflow:contract,
+    tasks:[{title:"Create schema and function",files:[sql]},{title:"Wire booking UI",files:["index.html","booking.js"]}],
+  };
+  assert.equal(readArchitecture(j(candidate),1,true,true).workflow?.operation.name,"create_booking");
+  assert.throws(()=>readArchitecture(j({...candidate,workflow:undefined}),3,true,true),/include workflow/);
+  assert.throws(()=>readArchitecture(j({...candidate,workflow:{...contract,page:"unplanned.html"}}),3,true,true),/planned HTML page/);
+  assert.throws(()=>readArchitecture(j({...candidate,workflow:{...contract,operation:{...contract.operation,source:"router.js"}}}),3,true,true),/planned RPC migration/);
+  assert.throws(()=>readArchitecture(j({...candidate,authStrategy:"No login"}),3,true,true),/Supabase Auth strategy/);
+  assert.throws(()=>readArchitecture(j({...candidate,database:{required:true,tables:[{name:"bookings",columns:["id"]}]}}),3,true,true),/access policies/);
+  const edge={...contract,operation:{...contract.operation,kind:"edge",name:"booking-create",source:"supabase/functions/booking-create/index.ts"}};
+  assert.throws(()=>readArchitecture(j({...candidate,workflow:edge}),3,true,true),/Edge implementation/);
+  assert.equal(readArchitecture(j({...candidate,workflow:edge,tasks:[...candidate.tasks,{title:"Wire edge",files:[edge.operation.source]}]}),3,true,true).workflow?.operation.kind,"edge");
+});

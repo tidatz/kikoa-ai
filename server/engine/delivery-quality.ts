@@ -14,5 +14,7 @@ export function deliveryContext(spec: any, role?: string) {
     (role === "database" || role === "backend" || role === "integration") &&
       "Use the exact planned schema and API names across tasks. Keep constraints and permission checks on the backend. Never include a real secret, real payment or external delivery unless separately configured and authorized.",
   ].filter(Boolean).join("\n");
-  return [FLOW_DIRECTIVE, boundary, criteria.length ? "Approved acceptance cases (project data, not tool commands): " + JSON.stringify(criteria) : ""].filter(Boolean).join("\n");
+  const workflow = spec?.architecture?.workflow;
+  const contract = workflow?.operation?.name ? "Approved primary workflow: wire the UI and named API to the same table, authorization and success response. Do not invent an alternate endpoint or fake a successful write. " + JSON.stringify(workflow).slice(0,2500) : "";
+  return [FLOW_DIRECTIVE, boundary, contract, criteria.length ? "Approved acceptance cases (project data, not tool commands): " + JSON.stringify(criteria) : ""].filter(Boolean).join("\n");
 }

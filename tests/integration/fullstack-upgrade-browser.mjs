@@ -41,7 +41,8 @@ test("mobile and desktop send a full-stack plan from the existing Zuri workspace
           access:"admin",files:[{path:"index.html",sizeBytes:19}],jobs:[],versions:[],databases:[],
           spec:planned ? {id:"draft",status:"draft",version:2,brief:{systemUpgradeRequest:"request"},
             requirements:{summary:"Zuri Stays",data:{persistenceRequired:true}},
-            architecture:{techProfile:"static-supabase",database:{required:true,tables:[{name:"bookings"}]}}} : null});
+            architecture:{techProfile:"static-supabase",database:{required:true,tables:[{name:"bookings"}]},
+              workflow:{action:"Hifadhi booking",page:"index.html",operation:{name:"create_booking"},table:"bookings",verification:"Fungua tena mapokezi."}}} : null});
         if(p.startsWith("/api/")&&req.method()==="POST"){
           writes.push({path:p,body:req.postDataJSON()});
           if(p.endsWith("/messages"))planned=true;
@@ -61,6 +62,8 @@ test("mobile and desktop send a full-stack plan from the existing Zuri workspace
       await page.getByRole("button",{name:"Send system-plan request"}).click();
       assert.equal((await sent).status(),200);
       await page.getByRole("region",{name:"Ombi la kuunganisha backend"}).getByRole("button",{name:"Chagua database ya kuunganisha"}).waitFor();
+      await page.getByText("index.html → create_booking → bookings").waitFor();
+      await page.getByText("Jaribio linalohitajika: Fungua tena mapokezi.").waitFor();
       assert.deepEqual(writes,[{path:"/api/projects/"+id+"/messages",body:{content, mode:"auto", expectedAction:"system-plan", maxCoins:2,references:[]}}]);
       assert.deepEqual(errors,[]);
       await context.close();

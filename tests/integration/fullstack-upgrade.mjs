@@ -70,7 +70,9 @@ test("existing static Zuri app: chat produces an approval-gated full-stack plan 
       assert.match(prompt,/"auth":\{"required":true/);
       if(++architectureCalls===1)return {text:JSON.stringify({techProfile:"static-web",tasks:[{title:"Only a visual mockup",files:["index.html"]}]})};
       assert.match(system,/do not substitute static-web/);
-      return {text:JSON.stringify({techProfile:"static-supabase",database:{required:true,tables:[{name:"bookings"}]},tasks:[{role:"database",title:"Wire real Zuri bookings and staff workflow",files:Object.keys(files)}]})};
+      return {text:JSON.stringify({techProfile:"static-supabase",database:{required:true,tables:[{name:"zuri_booking_requests",columns:["request_id","arrival","departure"],policies:["Staff can read approved records; guests may only call RPC"]}]},
+     authStrategy:"Supabase Auth with authorized reception staff",
+     workflow:{action:"Request a room",page:"index.html",operation:{kind:"rpc",name:"zuri_request_booking",source:"supabase/migrations/0001_zuri_booking_requests.sql",input:"Arrival and departure dates",success:"Durable request UUID"},table:"zuri_booking_requests",access:"Guest can submit; only staff can review",verification:"Reload the staff screen and find the request."},tasks:[{role:"database",title:"Wire real Zuri bookings and staff workflow",files:Object.keys(files)}]})};
     };
     await runJob(jobId);
     assert.equal(architectureCalls,2);

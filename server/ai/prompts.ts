@@ -36,6 +36,7 @@ Rules:
 - Reflect each clarification defaultAssumption in this provisional architecture. Only customer-confirmed decisions can permit build or provisioning.
 - Share one stylesheet (styles.css) and one script module per concern. Do not plan files that are not needed.
 - Plan a connected first workflow. For a backend project, agree on exact schema, action names, role boundaries and request/response shapes before wiring the UI. Include verification cases with observable expected results; a mock success screen is not verification.
+- For full-stack plans, include one workflow contract. List its HTML page and its operation source in the implementation tasks. An RPC source must be the numbered migration that creates it; an Edge source must be supabase/functions/<operation-name>/index.ts. Name the table this workflow persists to, list its columns and access policies, and say what a user can verify after refreshing. If login is required, describe Supabase Auth and the roles authorized at the backend. Do not claim the database or Edge Function is already live.
 - Plan at most {MAX_TASKS} implementation tasks, ordered. Each task lists the exact files it creates or edits. Roles: frontend, backend, database, integration.
 - Payments, email or other paid services in the generated app must be integration points that require the customer's own credentials; never fake success.
 Respond with ONLY a JSON object:
@@ -43,6 +44,7 @@ Respond with ONLY a JSON object:
  "frontend": {"structure": string, "designSystem": string},
  "backend": {"summary": string, "api": [{"name": string, "kind": "rest"|"rpc"|"none", "description": string}]},
  "database": {"required": boolean, "tables": [{"name": string, "columns": string[], "policies": string[]}]},
+ "workflow": {"action": string, "page": string, "operation": {"kind": "rpc"|"edge", "name": string, "source": string, "input": string, "success": string}, "table": string, "access": string, "verification": string} or null,
  "authStrategy": string, "integrations": [{"name": string, "approach": string}], "security": string[],
  "files": [{"path": string, "purpose": string}],
  "tasks": [{"seq": number, "role": "frontend"|"backend"|"database"|"integration", "title": string, "description": string, "files": string[]}],
